@@ -3,6 +3,7 @@ import * as customerService from '../services/customer.service.ts';
 import type {
   RegisterCustomerInput,
   LoginCustomerInput,
+  GoogleAuthInput,
   UpdateCustomerProfileInput,
   SafeCustomer,
 } from '../types/customer.types.ts';
@@ -181,6 +182,90 @@ export const login = async (
       sendJson(res, 401, { success: false, error: 'Invalid email or password' });
       return;
     }
+    sendJson(res, 400, { success: false, error: message });
+  }
+};
+
+export const googleAuth = async (
+  req: IncomingMessage,
+  res: ServerResponse
+): Promise<void> => {
+  try {
+    const body = await parseJsonBody<GoogleAuthInput>(req);
+    if (!body || typeof body !== 'object') {
+      sendJson(res, 400, {
+        success: false,
+        error: 'Invalid or empty JSON request body',
+      });
+      return;
+    }
+
+    const rawToken =
+      typeof body.credential === 'string' && body.credential.trim()
+        ? body.credential.trim()
+        : typeof body.idToken === 'string' && body.idToken.trim()
+        ? body.idToken.trim()
+        : '';
+
+    if (!rawToken) {
+      sendJson(res, 400, {
+        success: false,
+        error: "Validation failed: 'credential' (Google ID token) is required",
+      });
+      return;
+    }
+
+    const authData = await customerService.loginWithGoogle(rawToken);
+
+    sendJson(res, 200, {
+      success: true,
+      message: 'Google sign-in successful',
+      data: authData,
+    });
+  } catch (error: unknown) {
+    const err = error as { message?: string };
+    const message = err?.message || 'Google authentication failed';
+
+    if (message.startsWith('GOOGLE_AUTH_NOT_CONFIGURED')) {
+      sendJson(res, 503, {
+        success: false,
+        error: 'Google sign-in is not configured on the server',
+      });
+      return;
+    }
+
+    if (message.startsWith('GOOGLE_AUTH_MIGRATION_REQUIRED')) {
+      sendJson(res, 503, {
+        success: false,
+        error: 'Google sign-in is unavailable until the database migration is applied',
+      });
+      return;
+    }
+
+    if (message.startsWith('INVALID_GOOGLE_TOKEN')) {
+      sendJson(res, 401, {
+        success: false,
+        error: 'Invalid or expired Google ID token',
+      });
+      return;
+    }
+
+    if (message.startsWith('GOOGLE_EMAIL_NOT_VERIFIED')) {
+      sendJson(res, 403, {
+        success: false,
+        error: 'Google account email must be verified before signing in',
+      });
+      return;
+    }
+
+    if (message.startsWith('GOOGLE_ACCOUNT_CONFLICT')) {
+      sendJson(res, 409, {
+        success: false,
+        error: message.replace(/^GOOGLE_ACCOUNT_CONFLICT:\s*/, ''),
+      });
+      return;
+    }
+
     sendJson(res, 400, { success: false, error: message });
   }
 };

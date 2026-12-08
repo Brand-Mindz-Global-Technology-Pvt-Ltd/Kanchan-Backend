@@ -97,7 +97,10 @@ CREATE TABLE IF NOT EXISTS customers (
   id VARCHAR(64) NOT NULL,
   full_name VARCHAR(150) NOT NULL,
   email VARCHAR(191) NOT NULL,
-  password_hash VARCHAR(255) NOT NULL,
+  password_hash VARCHAR(255) NULL DEFAULT NULL,
+  google_sub VARCHAR(255) NULL DEFAULT NULL,
+  auth_provider ENUM('local', 'google', 'both') NOT NULL DEFAULT 'local',
+  email_verified TINYINT(1) NOT NULL DEFAULT 0,
   mobile_number VARCHAR(20) NULL,
   gender VARCHAR(20) NULL,
   address TEXT NULL,
@@ -105,6 +108,7 @@ CREATE TABLE IF NOT EXISTS customers (
   updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
   PRIMARY KEY (id),
   UNIQUE KEY uq_customers_email (email),
+  UNIQUE KEY uq_customers_google_sub (google_sub),
   KEY idx_customers_mobile (mobile_number)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 

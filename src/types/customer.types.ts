@@ -1,10 +1,14 @@
 import type { CustomerAddress } from './address.types.ts';
 import type { Order } from './order.types.ts';
 
+export type AuthProvider = 'local' | 'google' | 'both';
+
 export interface SafeCustomer {
   id: string;
   fullName: string;
   email: string;
+  authProvider?: AuthProvider | undefined;
+  emailVerified?: boolean | undefined;
   mobileNumber?: string | undefined;
   gender?: string | undefined;
   address?: string | undefined;
@@ -24,7 +28,8 @@ export interface AdminCustomerDetails extends SafeCustomer {
 }
 
 export interface CustomerRecord extends SafeCustomer {
-  passwordHash: string; // "salt:hash" - never exposed in responses
+  passwordHash: string | null; // "salt:hash" or null for Google-only accounts - never exposed in responses
+  googleSub?: string | undefined; // Google unique subject ('sub') identifier - never exposed in responses
 }
 
 export interface AuthSession {
@@ -48,6 +53,18 @@ export type LoginCustomerInput = {
   email: string;
   password: string;
 };
+
+export type GoogleAuthInput = {
+  credential?: string | undefined;
+  idToken?: string | undefined;
+};
+
+export interface VerifiedGoogleProfile {
+  sub: string;
+  email: string;
+  emailVerified: boolean;
+  name: string;
+}
 
 export type UpdateCustomerProfileInput = {
   fullName?: string | undefined;

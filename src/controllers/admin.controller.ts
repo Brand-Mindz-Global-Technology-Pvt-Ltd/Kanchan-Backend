@@ -335,4 +335,26 @@ export const getAdminCustomerDetails = async (
   }
 };
 
+export const getDashboardSummary = async (
+  req: IncomingMessage,
+  res: ServerResponse
+): Promise<void> => {
+  try {
+    const admin = authenticateAdminRequest(req, res);
+    if (!admin) return;
+
+    const data = await adminService.getDashboardMetrics();
+
+    sendJson(res, 200, {
+      success: true,
+      message: 'Dashboard metrics retrieved successfully',
+      data,
+    });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : 'Unknown error';
+    sendJson(res, 500, { success: false, error: message });
+  }
+};
+
+
 

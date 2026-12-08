@@ -30,6 +30,16 @@ export const handleCustomerRoutes = async (
     return true;
   }
 
+  // POST /api/auth/google
+  if (pathname === '/api/auth/google') {
+    if (method === 'POST') {
+      await customerController.googleAuth(req, res);
+      return true;
+    }
+    sendJson(res, 405, { success: false, error: `Method ${method} Not Allowed on /api/auth/google` });
+    return true;
+  }
+
   // POST /api/auth/logout
   if (pathname === '/api/auth/logout') {
     if (method === 'POST') {

@@ -40,6 +40,16 @@ export const handleAdminRoutes = async (
     return true;
   }
 
+  // GET /api/admin/dashboard
+  if (pathname === '/api/admin/dashboard') {
+    if (method === 'GET') {
+      await adminController.getDashboardSummary(req, res);
+      return true;
+    }
+    sendJson(res, 405, { success: false, error: `Method ${method} Not Allowed on /api/admin/dashboard` });
+    return true;
+  }
+
   // GET /api/admin/orders
   if (pathname === '/api/admin/orders') {
     if (method === 'GET') {

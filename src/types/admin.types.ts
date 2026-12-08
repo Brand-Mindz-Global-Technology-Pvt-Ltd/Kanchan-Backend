@@ -27,3 +27,48 @@ export interface AdminAuthResponseData {
   admin: SafeAdmin;
 }
 
+export interface DashboardStats {
+  realizedRevenue: number;
+  pendingCodRevenue: number;
+  totalOrders: number;
+  pendingOrders: number;
+  totalProducts: number;
+  totalCustomers: number;
+  lowStockCount: number;
+  outOfStockCount: number;
+}
+
+export interface DashboardRecentOrder {
+  id: string;
+  orderNumber: string;
+  customerName: string;
+  orderDate: string;
+  totalAmount: number;
+  orderStatus: string;
+  paymentMethod: string;
+  paymentStatus: string;
+}
+
+export interface DashboardBestSeller {
+  productId: string;
+  name: string;
+  category: string;
+  price: string | number;
+  image: string;
+  soldQuantity: number;
+  totalRevenue: number;
+}
+
+export interface DashboardTimelinePoint {
+  date: string;
+  dailyOrders: number;
+  grossSales: number;
+  realizedRevenue: number;
+}
+
+export interface AdminDashboardData {
+  stats: DashboardStats;
+  latestOrders: DashboardRecentOrder[];
+  bestSellingProducts: DashboardBestSeller[];
+  revenueTimeline: DashboardTimelinePoint[];
+}
