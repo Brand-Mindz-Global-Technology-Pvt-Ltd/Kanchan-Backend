@@ -171,21 +171,46 @@ function parsePriceNumeric(priceStr: string): number {
   return Number.isNaN(parsed) ? 0 : parsed;
 }
 
+const HOME_PRODUCT_CATEGORIES = [
+  'Indoor & Outdoor Plants',
+  'Pots & Planters',
+  'Seeds & Seedlings',
+  'Soil & Growing Medium',
+  'Organic Manure & Fertilizers',
+  'Gardening Tools',
+] as const;
+
+function resolveCanonicalHomeCategory(categoryName: string): string | null {
+  const normalizedTarget = normalizeCategory(categoryName);
+  for (const cat of HOME_PRODUCT_CATEGORIES) {
+    if (normalizeCategory(cat) === normalizedTarget) {
+      return cat;
+    }
+  }
+  return null;
+}
+
 /**
- * Validates category name against the categories table in MySQL.
- * Returns the matching category row's id and official name.
+ * Validates category name against the categories table in MySQL or the canonical Home categories.
+ * Returns the matching category row's id (nullable if not yet in categories table) and official name.
  */
-async function validateAndGetCategory(categoryName: string): Promise<{ id: string; name: string }> {
+async function validateAndGetCategory(categoryName: string): Promise<{ id: string | null; name: string }> {
   const cleanName = categoryName.trim();
   const [rows] = await pool.query<RowDataPacket[]>(
     "SELECT id, name FROM categories WHERE LOWER(REPLACE(REPLACE(name, ' ', ''), '-', '')) = LOWER(REPLACE(REPLACE(?, ' ', ''), '-', '')) LIMIT 1",
     [cleanName]
   );
   const row = rows[0];
-  if (!row) {
-    throw new Error(`CATEGORY_NOT_FOUND: Category '${categoryName}' does not exist in categories table`);
+  if (row) {
+    return { id: String(row['id']), name: String(row['name']) };
   }
-  return { id: String(row['id']), name: String(row['name']) };
+
+  const canonicalHomeCat = resolveCanonicalHomeCategory(cleanName);
+  if (canonicalHomeCat) {
+    return { id: null, name: canonicalHomeCat };
+  }
+
+  throw new Error(`CATEGORY_NOT_FOUND: Category '${categoryName}' does not exist in categories table`);
 }
 
 let isSeeded = false;
