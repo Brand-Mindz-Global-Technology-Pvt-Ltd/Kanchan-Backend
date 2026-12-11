@@ -49,13 +49,63 @@ export const getById = async (
   }
 };
 
+function validateCategoryFields(
+  body: CreateCategoryInput | UpdateCategoryInput,
+  requireName: boolean
+): string | null {
+  const record = body as Record<string, unknown>;
+
+  if (requireName) {
+    if (!record.name || typeof record.name !== 'string' || !record.name.trim()) {
+      return "Validation failed: 'name' is required and must be a non-empty string";
+    }
+  } else if (record.name !== undefined) {
+    if (typeof record.name !== 'string' || !record.name.trim()) {
+      return "Validation failed: 'name' must be a non-empty string";
+    }
+  }
+
+  if (typeof record.name === 'string' && record.name.trim().length > 100) {
+    return "Validation failed: 'name' must be 100 characters or fewer";
+  }
+
+  if (record.description !== undefined && typeof record.description !== 'string') {
+    return "Validation failed: 'description' must be a string";
+  }
+
+  if (record.image !== undefined) {
+    if (typeof record.image !== 'string') {
+      return "Validation failed: 'image' must be a string";
+    }
+    if (record.image.trim().length > 500) {
+      return "Validation failed: 'image' must be 500 characters or fewer";
+    }
+  }
+
+  if (record.productCount !== undefined) {
+    if (
+      typeof record.productCount !== 'number' ||
+      !Number.isInteger(record.productCount) ||
+      record.productCount < 0
+    ) {
+      return "Validation failed: 'productCount' must be a non-negative integer";
+    }
+  }
+
+  if (record.status !== undefined && record.status !== 'Active' && record.status !== 'Inactive') {
+    return "Validation failed: 'status' must be either 'Active' or 'Inactive'";
+  }
+
+  return null;
+}
+
 export const create = async (
   req: IncomingMessage,
   res: ServerResponse
 ): Promise<void> => {
   try {
     const body = await parseJsonBody<CreateCategoryInput>(req);
-    if (!body || typeof body !== 'object') {
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
       sendJson(res, 400, {
         success: false,
         error: 'Invalid or empty JSON request body',
@@ -63,10 +113,11 @@ export const create = async (
       return;
     }
 
-    if (!body.name || typeof body.name !== 'string' || !body.name.trim()) {
+    const validationError = validateCategoryFields(body, true);
+    if (validationError) {
       sendJson(res, 400, {
         success: false,
-        error: "Validation failed: 'name' is required and must be a non-empty string",
+        error: validationError,
       });
       return;
     }
@@ -77,14 +128,6 @@ export const create = async (
       sendJson(res, 400, {
         success: false,
         error: `Validation failed: A category with name '${trimmedName}' already exists`,
-      });
-      return;
-    }
-
-    if (body.status !== undefined && body.status !== 'Active' && body.status !== 'Inactive') {
-      sendJson(res, 400, {
-        success: false,
-        error: "Validation failed: 'status' must be either 'Active' or 'Inactive'",
       });
       return;
     }
@@ -116,7 +159,7 @@ export const update = async (
 ): Promise<void> => {
   try {
     const body = await parseJsonBody<UpdateCategoryInput>(req);
-    if (!body || typeof body !== 'object') {
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
       sendJson(res, 400, {
         success: false,
         error: 'Invalid or empty JSON request body',
@@ -124,15 +167,16 @@ export const update = async (
       return;
     }
 
-    if (body.name !== undefined) {
-      if (typeof body.name !== 'string' || !body.name.trim()) {
-        sendJson(res, 400, {
-          success: false,
-          error: "Validation failed: 'name' must be a non-empty string",
-        });
-        return;
-      }
+    const validationError = validateCategoryFields(body, false);
+    if (validationError) {
+      sendJson(res, 400, {
+        success: false,
+        error: validationError,
+      });
+      return;
+    }
 
+    if (body.name !== undefined) {
       const duplicate = await categoryService.getCategoryByName(body.name, id);
       if (duplicate) {
         sendJson(res, 400, {
@@ -141,14 +185,6 @@ export const update = async (
         });
         return;
       }
-    }
-
-    if (body.status !== undefined && body.status !== 'Active' && body.status !== 'Inactive') {
-      sendJson(res, 400, {
-        success: false,
-        error: "Validation failed: 'status' must be either 'Active' or 'Inactive'",
-      });
-      return;
     }
 
     const updated = await categoryService.updateCategory(id, body);

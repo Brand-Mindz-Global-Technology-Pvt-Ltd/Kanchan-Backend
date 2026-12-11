@@ -5,7 +5,14 @@ import * as customerService from '../services/customer.service.ts';
 import * as addressService from '../services/address.service.ts';
 import type { AdminLoginInput, SafeAdmin } from '../types/admin.types.ts';
 import type { AdminCustomerDetails } from '../types/customer.types.ts';
-import { ORDER_STATUSES, type OrderStatus, type UpdateOrderStatusInput } from '../types/order.types.ts';
+import {
+  ORDER_STATUSES,
+  PAYMENT_STATUSES,
+  type OrderStatus,
+  type PaymentStatus,
+  type UpdateOrderStatusInput,
+  type UpdateOrderPaymentStatusInput,
+} from '../types/order.types.ts';
 import { sendJson, parseJsonBody } from '../middleware/http.middleware.ts';
 
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
@@ -186,15 +193,30 @@ export const getAdminOrders = async (
       }
     }
 
-    const orders = await orderService.getAllOrders(statusParam);
+    const paymentStatusParam = url.searchParams.get('paymentStatus') || undefined;
+    if (paymentStatusParam) {
+      const normalizedPay = paymentStatusParam.trim().toLowerCase();
+      if (!PAYMENT_STATUSES.includes(normalizedPay as PaymentStatus)) {
+        sendJson(res, 400, {
+          success: false,
+          error: `Validation failed: Invalid paymentStatus '${paymentStatusParam}'. Valid statuses are: ${PAYMENT_STATUSES.join(', ')}`,
+        });
+        return;
+      }
+    }
+
+    const orders = await orderService.getAllOrders(statusParam, paymentStatusParam);
     sendJson(res, 200, {
       success: true,
       count: orders.length,
       data: orders,
     });
   } catch (error) {
-    const message = error instanceof Error ? error.message : 'Unknown error';
-    sendJson(res, 500, { success: false, error: message });
+    console.error('Failed to retrieve admin orders:', error);
+    sendJson(res, 500, {
+      success: false,
+      error: 'Failed to retrieve orders due to a database error',
+    });
   }
 };
 
@@ -251,7 +273,10 @@ export const updateAdminOrderStatus = async (
       sendJson(res, 404, { success: false, error: message });
       return;
     }
-    if (message.startsWith('ORDER_ALREADY_CANCELLED')) {
+    if (
+      message.startsWith('ORDER_ALREADY_CANCELLED') ||
+      message.startsWith('UNSUPPORTED_ORDER_STATUS')
+    ) {
       sendJson(res, 400, {
         success: false,
         error: message,
@@ -259,7 +284,80 @@ export const updateAdminOrderStatus = async (
       });
       return;
     }
-    sendJson(res, 400, { success: false, error: message });
+    console.error('Failed to update admin order status:', error);
+    sendJson(res, 500, {
+      success: false,
+      error: 'Failed to update order status due to an unexpected database error',
+    });
+  }
+};
+
+export const updateAdminOrderPaymentStatus = async (
+  req: IncomingMessage,
+  res: ServerResponse,
+  orderId: string
+): Promise<void> => {
+  try {
+    const admin = authenticateAdminRequest(req, res);
+    if (!admin) return;
+
+    if (!orderId || !orderId.trim()) {
+      sendJson(res, 400, { success: false, error: 'Order ID is required' });
+      return;
+    }
+
+    const body = await parseJsonBody<UpdateOrderPaymentStatusInput>(req);
+    if (!body || typeof body !== 'object') {
+      sendJson(res, 400, {
+        success: false,
+        error: 'Invalid or empty JSON request body',
+      });
+      return;
+    }
+
+    if (
+      !body.paymentStatus ||
+      typeof body.paymentStatus !== 'string' ||
+      body.paymentStatus.trim().toLowerCase() !== 'paid'
+    ) {
+      sendJson(res, 400, {
+        success: false,
+        error: "Validation failed: Admin payment collection only accepts paymentStatus: 'paid'",
+      });
+      return;
+    }
+
+    const updatedOrder = await orderService.markCodOrderPaidByAdmin(orderId);
+
+    sendJson(res, 200, {
+      success: true,
+      message: `COD payment for order '${updatedOrder.orderNumber}' marked as paid`,
+      data: updatedOrder,
+    });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : 'Unknown error';
+    if (message.startsWith('ORDER_NOT_FOUND')) {
+      sendJson(res, 404, { success: false, error: message });
+      return;
+    }
+    if (
+      message.startsWith('ONLINE_PAYMENT_CANNOT_BE_MARKED_PAID_BY_ADMIN') ||
+      message.startsWith('ORDER_CANCELLED_PAYMENT_UPDATE_FORBIDDEN') ||
+      message.startsWith('PAYMENT_ALREADY_PAID') ||
+      message.startsWith('INVALID_PAYMENT_STATUS_TRANSITION')
+    ) {
+      sendJson(res, 400, {
+        success: false,
+        error: message,
+        message: message.replace(/^[A-Z_]+:\s*/, ''),
+      });
+      return;
+    }
+    console.error('Failed to update admin order payment status:', error);
+    sendJson(res, 500, {
+      success: false,
+      error: 'Failed to update payment status due to an unexpected database error',
+    });
   }
 };
 

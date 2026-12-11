@@ -40,10 +40,28 @@ function parsePriceNumeric(priceStr?: string | number | null): number | undefine
 }
 
 function mapRowToCartItem(row: CartItemRow): CartItem {
-  const unitPrice = Number(row.price) || Number(row.current_price_numeric) || 0;
-  const origPrice = row.original_price !== null && row.original_price !== undefined
-    ? Number(row.original_price)
-    : parsePriceNumeric(row.current_original_price_str);
+  const currentLivePrice =
+    row.current_price_numeric !== null &&
+    row.current_price_numeric !== undefined &&
+    !Number.isNaN(Number(row.current_price_numeric))
+      ? Number(row.current_price_numeric)
+      : undefined;
+  const storedSnapshotPrice =
+    row.price !== null &&
+    row.price !== undefined &&
+    !Number.isNaN(Number(row.price))
+      ? Number(row.price)
+      : undefined;
+  const unitPrice = currentLivePrice ?? storedSnapshotPrice ?? 0;
+
+  const currentOrigPrice = parsePriceNumeric(row.current_original_price_str);
+  const storedOrigPrice =
+    row.original_price !== null &&
+    row.original_price !== undefined &&
+    !Number.isNaN(Number(row.original_price))
+      ? Number(row.original_price)
+      : undefined;
+  const origPrice = currentOrigPrice ?? storedOrigPrice;
 
   const quantity = Number(row.quantity) || 1;
   const itemSubtotal = unitPrice * quantity;
@@ -272,9 +290,18 @@ export function updateCartItemQuantity(
     }
 
     const now = new Date();
+    const livePrice =
+      item['price_numeric'] !== null &&
+      item['price_numeric'] !== undefined &&
+      !Number.isNaN(Number(item['price_numeric']))
+        ? Number(item['price_numeric'])
+        : 0;
+    const origNumeric = parsePriceNumeric(item['prod_orig_price']);
+    const liveOriginalPrice = origNumeric && origNumeric > livePrice ? origNumeric : null;
+
     await pool.query(
-      'UPDATE cart_items SET quantity = ?, updated_at = ? WHERE id = ?',
-      [quantity, now, item['id']]
+      'UPDATE cart_items SET quantity = ?, price = ?, original_price = ?, updated_at = ? WHERE id = ?',
+      [quantity, livePrice, liveOriginalPrice, now, item['id']]
     );
 
     return await getCart(customerId);

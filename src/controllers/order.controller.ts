@@ -93,6 +93,7 @@ export const createOrder = async (
       message.startsWith('OUT_OF_STOCK') ||
       message.startsWith('INSUFFICIENT_STOCK') ||
       message.startsWith('PRODUCT_NOT_AVAILABLE') ||
+      message.startsWith('ONLINE_PAYMENT_REQUIRES_VERIFICATION') ||
       message.startsWith('Validation failed')
     ) {
       sendJson(res, 400, {
@@ -103,6 +104,25 @@ export const createOrder = async (
       return;
     }
     sendJson(res, 400, { success: false, error: message });
+  }
+};
+
+export const getCheckoutSummary = async (
+  req: IncomingMessage,
+  res: ServerResponse
+): Promise<void> => {
+  try {
+    const customer = await authenticateRequest(req, res);
+    if (!customer) return;
+
+    const summary = await orderService.getCheckoutSummary(customer.id);
+    sendJson(res, 200, {
+      success: true,
+      data: summary,
+    });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : 'Unknown error';
+    sendJson(res, 500, { success: false, error: message });
   }
 };
 

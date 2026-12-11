@@ -125,9 +125,9 @@ export function getAllEnquiries(
     }
 
     if (searchQuery) {
-      conditions.push('(LOWER(customer_name) LIKE ? OR LOWER(email) LIKE ? OR phone LIKE ?)');
+      conditions.push('(LOWER(customer_name) LIKE ? OR LOWER(email) LIKE ? OR phone LIKE ? OR LOWER(subject) LIKE ? OR LOWER(message) LIKE ?)');
       const wild = `%${searchQuery.toLowerCase()}%`;
-      params.push(wild, wild, wild);
+      params.push(wild, wild, wild, wild, wild);
     }
 
     if (conditions.length > 0) {

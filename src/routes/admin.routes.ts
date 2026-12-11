@@ -72,6 +72,18 @@ export const handleAdminRoutes = async (
     return true;
   }
 
+  // PATCH /api/admin/orders/:id/payment-status
+  const orderPaymentStatusMatch = pathname.match(/^\/api\/admin\/orders\/([^/]+)\/payment-status$/);
+  if (orderPaymentStatusMatch) {
+    if (method === 'PATCH') {
+      const orderId = decodeURIComponent(orderPaymentStatusMatch[1]!);
+      await adminController.updateAdminOrderPaymentStatus(req, res, orderId);
+      return true;
+    }
+    sendJson(res, 405, { success: false, error: `Method ${method} Not Allowed on ${pathname}` });
+    return true;
+  }
+
   // GET /api/admin/customers
   if (pathname === '/api/admin/customers') {
     if (method === 'GET') {

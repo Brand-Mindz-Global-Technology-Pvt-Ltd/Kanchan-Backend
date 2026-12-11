@@ -25,104 +25,37 @@ function mapRowToCategory(row: CategoryRow): Category {
   };
 }
 
-// Initial mock categories matching verified Kanchan Frontend data
-const INITIAL_CATEGORIES: Category[] = [
-  {
-    id: 'cat-1',
-    name: 'Tropical',
-    description: 'Exotic tropical plants for indoor spaces',
-    image: '/src/assets/categories/img-1.png',
-    productCount: 25,
-    status: 'Active',
-  },
-  {
-    id: 'cat-2',
-    name: 'Low Light',
-    description: 'Plants that thrive in low light conditions',
-    image: '/src/assets/categories/img-2.png',
-    productCount: 18,
-    status: 'Active',
-  },
-  {
-    id: 'cat-3',
-    name: 'Air Purifying',
-    description: 'Plants known for their air cleaning properties',
-    image: '/src/assets/categories/img-3.png',
-    productCount: 22,
-    status: 'Active',
-  },
-  {
-    id: 'cat-4',
-    name: 'Flowering',
-    description: 'Beautiful flowering plants for your home',
-    image: '/src/assets/categories/img-4.png',
-    productCount: 15,
-    status: 'Active',
-  },
-  {
-    id: 'cat-5',
-    name: 'Succulents',
-    description: 'Low-maintenance succulent plants',
-    image: '/src/assets/categories/img-5.png',
-    productCount: 30,
-    status: 'Active',
-  },
-  {
-    id: 'cat-6',
-    name: 'Outdoor',
-    description: 'Plants perfect for outdoor gardens',
-    image: '/src/assets/categories/img-6.png',
-    productCount: 20,
-    status: 'Active',
-  },
-];
-
-let isSeeded = false;
-
-/**
- * Ensures initial verified categories are seeded into MySQL when the categories table is empty.
- * Preserves initial category IDs (cat-1 to cat-6) and default catalogue records.
- */
-export async function ensureInitialCategoriesSeeded(): Promise<void> {
-  if (isSeeded) return;
-
-  try {
-    const [rows] = await pool.query<RowDataPacket[]>('SELECT COUNT(*) as count FROM categories');
-    const count = Number(rows[0]?.['count']) || 0;
-
-    if (count === 0) {
-      for (const cat of INITIAL_CATEGORIES) {
-        await pool.query(
-          `INSERT INTO categories (id, name, description, image, product_count, status)
-           VALUES (?, ?, ?, ?, ?, ?)
-           ON DUPLICATE KEY UPDATE id=id`,
-          [cat.id, cat.name, cat.description, cat.image, cat.productCount, cat.status || 'Active']
-        );
-      }
-    }
-    isSeeded = true;
-  } catch (error) {
-    console.warn('[CategoryService] Could not check/seed categories in MySQL:', error instanceof Error ? error.message : error);
-  }
-}
+const CATEGORY_SELECT_BASE = `
+  SELECT
+    c.id,
+    c.name,
+    c.description,
+    c.image,
+    COUNT(DISTINCT p.id) AS product_count,
+    c.status
+  FROM categories c
+  LEFT JOIN products p
+    ON (
+      p.category_id = c.id
+      OR (p.category_id IS NULL AND LOWER(TRIM(p.category)) = LOWER(TRIM(c.name)))
+    )
+`;
 
 export const getAllCategories = async (filters?: {
   status?: string | undefined;
   search?: string | undefined;
 }): Promise<Category[]> => {
-  await ensureInitialCategoriesSeeded();
-
-  let query = 'SELECT id, name, description, image, product_count, status FROM categories';
+  let query = CATEGORY_SELECT_BASE;
   const conditions: string[] = [];
   const params: (string | number)[] = [];
 
   if (filters?.status && filters.status.trim().toLowerCase() !== 'all') {
-    conditions.push('LOWER(status) = LOWER(?)');
+    conditions.push('LOWER(c.status) = LOWER(?)');
     params.push(filters.status.trim());
   }
 
   if (filters?.search && filters.search.trim()) {
-    conditions.push('(LOWER(name) LIKE ? OR LOWER(description) LIKE ?)');
+    conditions.push('(LOWER(c.name) LIKE ? OR LOWER(c.description) LIKE ?)');
     const term = `%${filters.search.trim().toLowerCase()}%`;
     params.push(term, term);
   }
@@ -131,17 +64,18 @@ export const getAllCategories = async (filters?: {
     query += ' WHERE ' + conditions.join(' AND ');
   }
 
-  query += ' ORDER BY created_at ASC, id ASC';
+  query += ' GROUP BY c.id, c.name, c.description, c.image, c.status, c.created_at ORDER BY c.created_at ASC, c.id ASC';
 
   const [rows] = await pool.query<CategoryRow[]>(query, params);
   return rows.map(mapRowToCategory);
 };
 
 export const getCategoryById = async (id: string): Promise<Category | undefined> => {
-  await ensureInitialCategoriesSeeded();
-
   const [rows] = await pool.query<CategoryRow[]>(
-    'SELECT id, name, description, image, product_count, status FROM categories WHERE id = ? LIMIT 1',
+    `${CATEGORY_SELECT_BASE}
+     WHERE c.id = ?
+     GROUP BY c.id, c.name, c.description, c.image, c.status
+     LIMIT 1`,
     [id]
   );
 
@@ -153,17 +87,15 @@ export const getCategoryByName = async (
   name: string,
   excludeId?: string
 ): Promise<Category | undefined> => {
-  await ensureInitialCategoriesSeeded();
-
-  let query = 'SELECT id, name, description, image, product_count, status FROM categories WHERE LOWER(name) = LOWER(?)';
+  let query = `${CATEGORY_SELECT_BASE} WHERE LOWER(c.name) = LOWER(?)`;
   const params: (string | number)[] = [name.trim()];
 
   if (excludeId) {
-    query += ' AND id != ?';
+    query += ' AND c.id != ?';
     params.push(excludeId);
   }
 
-  query += ' LIMIT 1';
+  query += ' GROUP BY c.id, c.name, c.description, c.image, c.status LIMIT 1';
 
   const [rows] = await pool.query<CategoryRow[]>(query, params);
   const row = rows[0];
@@ -171,43 +103,36 @@ export const getCategoryByName = async (
 };
 
 export const createCategory = async (input: CreateCategoryInput): Promise<Category> => {
-  await ensureInitialCategoriesSeeded();
-
   const trimmedName = input.name.trim();
   const id = `cat-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
-  const fallbackImage = '/src/assets/categories/img-1.png';
-
-  const newCategory: Category = {
-    id,
-    name: trimmedName,
-    description: input.description?.trim() || '',
-    image: input.image?.trim() || fallbackImage,
-    productCount: input.productCount ?? 0,
-    status: input.status || 'Active',
-  };
+  const description = input.description !== undefined ? input.description.trim() : '';
+  const image = input.image !== undefined ? input.image.trim() : '';
+  const initialProductCount = input.productCount ?? 0;
+  const status = input.status || 'Active';
 
   await pool.query<ResultSetHeader>(
     `INSERT INTO categories (id, name, description, image, product_count, status)
      VALUES (?, ?, ?, ?, ?, ?)`,
-    [
-      newCategory.id,
-      newCategory.name,
-      newCategory.description,
-      newCategory.image,
-      newCategory.productCount,
-      newCategory.status,
-    ]
+    [id, trimmedName, description, image, initialProductCount, status]
   );
 
-  return newCategory;
+  const created = await getCategoryById(id);
+  return (
+    created ?? {
+      id,
+      name: trimmedName,
+      description,
+      image,
+      productCount: initialProductCount,
+      status,
+    }
+  );
 };
 
 export const updateCategory = async (
   id: string,
   input: UpdateCategoryInput
 ): Promise<Category | null> => {
-  await ensureInitialCategoriesSeeded();
-
   const existing = await getCategoryById(id);
   if (!existing) {
     return null;
@@ -216,29 +141,39 @@ export const updateCategory = async (
   const updatedName = input.name !== undefined ? input.name.trim() : existing.name;
   const updatedDesc = input.description !== undefined ? input.description.trim() : existing.description;
   const updatedImage = input.image !== undefined ? input.image.trim() : existing.image;
-  const updatedProductCount = input.productCount !== undefined ? input.productCount : existing.productCount;
   const updatedStatus = input.status !== undefined ? input.status : (existing.status || 'Active');
+
+  const assignments = ['name = ?', 'description = ?', 'image = ?', 'status = ?'];
+  const params: (string | number)[] = [updatedName, updatedDesc, updatedImage, updatedStatus];
+
+  if (input.productCount !== undefined) {
+    assignments.push('product_count = ?');
+    params.push(input.productCount);
+  }
+
+  params.push(id);
 
   await pool.query<ResultSetHeader>(
     `UPDATE categories
-     SET name = ?, description = ?, image = ?, product_count = ?, status = ?
+     SET ${assignments.join(', ')}
      WHERE id = ?`,
-    [updatedName, updatedDesc, updatedImage, updatedProductCount, updatedStatus, id]
+    params
   );
 
-  return {
-    id,
-    name: updatedName,
-    description: updatedDesc,
-    image: updatedImage,
-    productCount: updatedProductCount,
-    status: updatedStatus,
-  };
+  const updated = await getCategoryById(id);
+  return (
+    updated ?? {
+      id,
+      name: updatedName,
+      description: updatedDesc,
+      image: updatedImage,
+      productCount: existing.productCount,
+      status: updatedStatus,
+    }
+  );
 };
 
 export const deleteCategory = async (id: string): Promise<boolean> => {
-  await ensureInitialCategoriesSeeded();
-
   const [result] = await pool.query<ResultSetHeader>(
     'DELETE FROM categories WHERE id = ?',
     [id]

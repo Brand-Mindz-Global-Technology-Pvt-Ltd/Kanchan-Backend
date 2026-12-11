@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import type { RowDataPacket } from 'mysql2/promise';
+import type { PoolConnection, RowDataPacket } from 'mysql2/promise';
 import { pool } from '../config/db.ts';
 import type {
   Order,
@@ -7,7 +7,9 @@ import type {
   OrderProduct,
   CreateOrderInput,
   PaymentMethod,
+  PaymentStatus,
   OrderStatus,
+  CheckoutPricingSummary,
 } from '../types/order.types.ts';
 import type { SafeCustomer } from '../types/customer.types.ts';
 import type { CustomerAddress } from '../types/address.types.ts';
@@ -30,7 +32,10 @@ interface OrderRow extends RowDataPacket {
   free_shipping_threshold: string | number;
   total_amount: string | number;
   payment_method: PaymentMethod;
-  payment_status: any;
+  payment_status: PaymentStatus;
+  transaction_id?: string | null;
+  merchant_transaction_id?: string | null;
+  payment_collected_at?: Date | string | null;
   order_status: OrderStatus;
   order_date: Date | string;
   stock_restored: number | boolean;
@@ -55,11 +60,39 @@ interface OrderItemRow extends RowDataPacket {
   created_at: Date | string;
 }
 
-const FREE_SHIPPING_THRESHOLD = 799;
-const STANDARD_DELIVERY_FEE = 99;
+export const FREE_SHIPPING_THRESHOLD = 799;
+export const STANDARD_DELIVERY_FEE = 99;
+
+export function calculateOrderPricing(subtotal: number): {
+  subtotal: number;
+  discount: number;
+  deliveryFee: number;
+  isFreeShipping: boolean;
+  freeShippingThreshold: number;
+  totalPayable: number;
+} {
+  const safeSubtotal = Math.max(0, Number(subtotal) || 0);
+  const isFreeShipping = safeSubtotal >= FREE_SHIPPING_THRESHOLD;
+  const deliveryFee = safeSubtotal === 0 || isFreeShipping ? 0 : STANDARD_DELIVERY_FEE;
+  const discount = 0;
+  const totalPayable = Math.max(0, safeSubtotal - discount + deliveryFee);
+
+  return {
+    subtotal: safeSubtotal,
+    discount,
+    deliveryFee,
+    isFreeShipping,
+    freeShippingThreshold: FREE_SHIPPING_THRESHOLD,
+    totalPayable,
+  };
+}
 
 // In-memory cache synced with MySQL to support synchronous downstream modules (e.g. admin controller)
 const ordersById: Map<string, Order> = new Map();
+
+export function registerOrderInCache(order: Order): void {
+  ordersById.set(order.id, order);
+}
 
 function parsePriceNumeric(priceStr?: string | number | null): number | undefined {
   if (priceStr === undefined || priceStr === null) return undefined;
@@ -145,6 +178,16 @@ function mapRowToOrder(row: OrderRow, items: OrderItem[]): Order {
     totalAmount: Number(row.total_amount),
     paymentMethod: row.payment_method,
     paymentStatus: row.payment_status,
+    ...(row['transaction_id'] ? { transactionId: String(row['transaction_id']) } : {}),
+    ...(row['merchant_transaction_id'] ? { merchantTransactionId: String(row['merchant_transaction_id']) } : {}),
+    ...(row['payment_collected_at']
+      ? {
+          paymentCollectedAt:
+            row['payment_collected_at'] instanceof Date
+              ? row['payment_collected_at'].toISOString()
+              : String(row['payment_collected_at']),
+        }
+      : {}),
     orderStatus: row.order_status,
     orderDate: orderDateStr,
     stockRestored: Boolean(row.stock_restored),
@@ -153,10 +196,86 @@ function mapRowToOrder(row: OrderRow, items: OrderItem[]): Order {
   };
 }
 
+export async function getCheckoutSummary(customerId: string): Promise<CheckoutPricingSummary> {
+  const [rows] = await pool.query<RowDataPacket[]>(
+    `SELECT
+       c.product_id,
+       c.variant,
+       c.pot_type,
+       c.quantity,
+       p.name as product_name,
+       p.price_numeric,
+       p.original_price,
+       p.image as product_image
+     FROM cart_items c
+     JOIN products p ON c.product_id = p.id
+     WHERE c.customer_id = ?
+     ORDER BY c.created_at ASC, c.id ASC`,
+    [customerId]
+  );
+
+  const items: OrderItem[] = [];
+  let subtotal = 0;
+  let totalSavings = 0;
+  let itemCount = 0;
+
+  for (const row of rows) {
+    const quantity = Number(row['quantity']) || 1;
+    const effectivePrice = Number(row['price_numeric']) || 0;
+    const origNumeric = parsePriceNumeric(row['original_price']);
+    const hasOffer = origNumeric !== undefined && origNumeric > effectivePrice;
+    const normalPrice = hasOffer ? origNumeric! : effectivePrice;
+    const discountPerUnit = hasOffer ? normalPrice - effectivePrice : 0;
+    const itemTotal = effectivePrice * quantity;
+    const itemSavings = discountPerUnit * quantity;
+
+    subtotal += itemTotal;
+    totalSavings += itemSavings;
+    itemCount += quantity;
+
+    items.push({
+      productId: String(row['product_id']),
+      productName: String(row['product_name']),
+      variant: row['variant'] ? String(row['variant']) : undefined,
+      potType: row['pot_type'] ? String(row['pot_type']) : undefined,
+      price: effectivePrice,
+      originalPrice: hasOffer ? normalPrice : undefined,
+      discountPerUnit,
+      quantity,
+      totalPrice: itemTotal,
+      totalSavings: itemSavings,
+      image: String(row['product_image'] || ''),
+    });
+  }
+
+  const pricing = calculateOrderPricing(subtotal);
+
+  return {
+    customerId,
+    items,
+    itemCount,
+    subtotal: pricing.subtotal,
+    totalSavings,
+    discount: pricing.discount,
+    deliveryFee: pricing.deliveryFee,
+    isFreeShipping: pricing.isFreeShipping,
+    freeShippingThreshold: pricing.freeShippingThreshold,
+    totalPayable: pricing.totalPayable,
+    currency: 'INR',
+  };
+}
+
 export function createOrder(
   customer: SafeCustomer,
   input: CreateOrderInput
 ): Promise<Order> & Order {
+  // Reject non-COD payment methods on the direct COD order creation endpoint
+  if (input.paymentMethod !== undefined && input.paymentMethod !== 'cod') {
+    throw new Error(
+      'ONLINE_PAYMENT_REQUIRES_VERIFICATION: Online payment orders cannot be created through the COD endpoint without verified payment.'
+    );
+  }
+
   // Synchronous fallback stub to satisfy sync callers if any
   const syncFallbackOrder: Order = {
     id: `ord-${Date.now()}`,
@@ -195,6 +314,8 @@ export function createOrder(
     createdAt: new Date().toISOString(),
     updatedAt: new Date().toISOString(),
   };
+
+  syncFallbackOrder.paymentMethod = 'cod';
 
   const promise = (async () => {
     // 1. Validate deliveryAddressId
@@ -383,12 +504,13 @@ export function createOrder(
         );
       }
 
-      // Delivery fee calculation
-      const deliveryFee = subtotal >= FREE_SHIPPING_THRESHOLD ? 0 : STANDARD_DELIVERY_FEE;
-      const totalAmount = subtotal + deliveryFee;
+      // Delivery fee & authoritative total calculation
+      const pricing = calculateOrderPricing(subtotal);
+      const deliveryFee = pricing.deliveryFee;
+      const totalAmount = pricing.totalPayable;
 
-      // Payment method & status handling
-      const paymentMethod: PaymentMethod = input.paymentMethod === 'cod' ? 'cod' : 'online';
+      // Enforce COD-only on direct order creation (online orders require verified gateway flow)
+      const paymentMethod: PaymentMethod = 'cod';
       const now = new Date();
       const orderId = `ord-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
       const orderNumber = `ORD-${now.getFullYear()}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
@@ -681,11 +803,14 @@ export function cancelOrder(
   return Object.assign(promise, fallbackOrder) as any;
 }
 
-export function getAllOrders(status?: string): Promise<Order[]> & Order[] {
+export function getAllOrders(status?: string, paymentStatus?: string): Promise<Order[]> & Order[] {
   const normalizedStatus = status?.trim().toLowerCase();
+  const normalizedPaymentStatus = paymentStatus?.trim().toLowerCase();
   const cachedList: Order[] = [];
   for (const o of ordersById.values()) {
-    if (!normalizedStatus || o.orderStatus.toLowerCase() === normalizedStatus) {
+    const matchesOrder = !normalizedStatus || o.orderStatus.toLowerCase() === normalizedStatus;
+    const matchesPayment = !normalizedPaymentStatus || o.paymentStatus.toLowerCase() === normalizedPaymentStatus;
+    if (matchesOrder && matchesPayment) {
       cachedList.push({ ...o });
     }
   }
@@ -693,10 +818,18 @@ export function getAllOrders(status?: string): Promise<Order[]> & Order[] {
 
   const promise = (async () => {
     let query = 'SELECT * FROM orders';
+    const conditions: string[] = [];
     const params: string[] = [];
     if (normalizedStatus) {
-      query += ' WHERE LOWER(order_status) = ?';
+      conditions.push('LOWER(order_status) = ?');
       params.push(normalizedStatus);
+    }
+    if (normalizedPaymentStatus) {
+      conditions.push('LOWER(payment_status) = ?');
+      params.push(normalizedPaymentStatus);
+    }
+    if (conditions.length > 0) {
+      query += ' WHERE ' + conditions.join(' AND ');
     }
     query += ' ORDER BY created_at DESC';
 
@@ -734,6 +867,47 @@ export function getAllOrders(status?: string): Promise<Order[]> & Order[] {
   }) as any;
 }
 
+const CORE_COD_ORDER_STATUSES: ReadonlySet<OrderStatus> = new Set([
+  'pending',
+  'processing',
+  'shipped',
+  'delivered',
+  'cancelled',
+]);
+
+async function isOrderStatusSupportedInDb(
+  connection: PoolConnection,
+  status: OrderStatus
+): Promise<boolean> {
+  if (CORE_COD_ORDER_STATUSES.has(status)) {
+    return true;
+  }
+  const [rows] = await connection.query<RowDataPacket[]>(
+    `SELECT COLUMN_TYPE
+     FROM information_schema.columns
+     WHERE table_schema = DATABASE()
+       AND table_name = 'orders'
+       AND column_name = 'order_status'
+     LIMIT 1`
+  );
+  const columnType = String(rows[0]?.['COLUMN_TYPE'] || '').toLowerCase();
+  return columnType.includes(`'${status.toLowerCase()}'`);
+}
+
+async function hasPaymentCollectedAtColumn(
+  connection: PoolConnection
+): Promise<boolean> {
+  const [rows] = await connection.query<RowDataPacket[]>(
+    `SELECT 1 AS has_col
+     FROM information_schema.columns
+     WHERE table_schema = DATABASE()
+       AND table_name = 'orders'
+       AND column_name = 'payment_collected_at'
+     LIMIT 1`
+  );
+  return rows.length > 0;
+}
+
 export function updateOrderStatusByAdmin(
   orderId: string,
   newStatus: OrderStatus
@@ -746,6 +920,13 @@ export function updateOrderStatusByAdmin(
     await connection.beginTransaction();
 
     try {
+      const statusSupported = await isOrderStatusSupportedInDb(connection, newStatus);
+      if (!statusSupported) {
+        throw new Error(
+          `UNSUPPORTED_ORDER_STATUS: Order status '${newStatus}' is not enabled in the current database schema until migration 002 is applied.`
+        );
+      }
+
       const [rows] = await connection.query<OrderRow[]>(
         'SELECT * FROM orders WHERE id = ? FOR UPDATE',
         [orderId.trim()]
@@ -807,4 +988,85 @@ export function updateOrderStatusByAdmin(
   })();
 
   return Object.assign(promise, fallbackOrder) as any;
+}
+
+export async function markCodOrderPaidByAdmin(orderId: string): Promise<Order> {
+  const connection = await pool.getConnection();
+  await connection.beginTransaction();
+
+  try {
+    const [rows] = await connection.query<OrderRow[]>(
+      'SELECT * FROM orders WHERE id = ? FOR UPDATE',
+      [orderId.trim()]
+    );
+    const row = rows[0];
+    if (!row) {
+      throw new Error(`ORDER_NOT_FOUND: Order with ID '${orderId}' not found`);
+    }
+
+    if (row.payment_method !== 'cod') {
+      throw new Error(
+        `ONLINE_PAYMENT_CANNOT_BE_MARKED_PAID_BY_ADMIN: Order '${row.order_number}' uses online payment and cannot be manually marked as collected.`
+      );
+    }
+
+    if (row.order_status === 'cancelled') {
+      throw new Error(
+        `ORDER_CANCELLED_PAYMENT_UPDATE_FORBIDDEN: Cancelled order '${row.order_number}' cannot be marked as paid.`
+      );
+    }
+
+    if (row.payment_status === 'paid') {
+      throw new Error(
+        `PAYMENT_ALREADY_PAID: Order '${row.order_number}' payment is already marked as paid.`
+      );
+    }
+
+    if (row.payment_status !== 'pending') {
+      throw new Error(
+        `INVALID_PAYMENT_STATUS_TRANSITION: Order '${row.order_number}' has payment status '${row.payment_status}' and cannot be marked as collected.`
+      );
+    }
+
+    const now = new Date();
+    const hasCollectedAt = await hasPaymentCollectedAtColumn(connection);
+
+    if (hasCollectedAt) {
+      await connection.query(
+        'UPDATE orders SET payment_status = ?, payment_collected_at = ?, updated_at = ? WHERE id = ?',
+        ['paid', now, now, row.id]
+      );
+    } else {
+      await connection.query(
+        'UPDATE orders SET payment_status = ?, updated_at = ? WHERE id = ?',
+        ['paid', now, row.id]
+      );
+    }
+
+    const [itemRows] = await connection.query<OrderItemRow[]>(
+      'SELECT * FROM order_items WHERE order_id = ? ORDER BY id ASC',
+      [row.id]
+    );
+
+    await connection.commit();
+
+    const items = itemRows.map(mapRowToOrderItem);
+    const updatedOrder = mapRowToOrder(
+      {
+        ...row,
+        payment_status: 'paid',
+        ...(hasCollectedAt ? { payment_collected_at: now } : {}),
+        updated_at: now,
+      },
+      items
+    );
+
+    ordersById.set(updatedOrder.id, updatedOrder);
+    return updatedOrder;
+  } catch (error) {
+    await connection.rollback();
+    throw error;
+  } finally {
+    connection.release();
+  }
 }

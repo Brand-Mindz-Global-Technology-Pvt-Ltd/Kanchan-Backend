@@ -13,7 +13,7 @@ export class PayloadTooLargeError extends Error {
 export const setCorsHeaders = (res: ServerResponse): void => {
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, PATCH, OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, Idempotency-Key');
 };
 
 export const sendJson = (res: ServerResponse, statusCode: number, data: unknown): void => {
@@ -25,17 +25,16 @@ export const sendJson = (res: ServerResponse, statusCode: number, data: unknown)
   res.end(JSON.stringify(data));
 };
 
-export const parseJsonBody = async <T = unknown>(
+export const readRawBody = async (
   req: IncomingMessage,
   res?: ServerResponse
-): Promise<T | null> => {
+): Promise<string> => {
   return new Promise((resolve, reject) => {
     const response = res || (req as unknown as { res?: ServerResponse }).res;
     let bytesReceived = 0;
     let isOversized = false;
     let body = '';
 
-    // Fast-path: Check Content-Length header upfront if present
     const contentLengthHeader = req.headers['content-length'];
     if (contentLengthHeader) {
       const contentLength = Number(contentLengthHeader);
@@ -45,7 +44,6 @@ export const parseJsonBody = async <T = unknown>(
           `Payload Too Large: Request body size (${contentLength} bytes) exceeds the 1MB limit`
         );
 
-        // Safely discard incoming stream chunks without accumulating into memory
         req.on('data', () => {});
         req.resume();
 
@@ -68,9 +66,8 @@ export const parseJsonBody = async <T = unknown>(
       bytesReceived += chunk.length;
       if (bytesReceived > MAX_BODY_SIZE) {
         isOversized = true;
-        body = ''; // Free accumulated memory immediately
+        body = '';
 
-        // Stop accumulating and discard remaining incoming stream chunks
         req.removeAllListeners('data');
         req.on('data', () => {});
         req.resume();
@@ -91,21 +88,12 @@ export const parseJsonBody = async <T = unknown>(
         return;
       }
 
-      body += chunk.toString();
+      body += chunk.toString('utf8');
     });
 
     req.on('end', () => {
       if (isOversized) return;
-
-      if (!body.trim()) {
-        resolve(null);
-        return;
-      }
-      try {
-        resolve(JSON.parse(body) as T);
-      } catch {
-        reject(new Error('Invalid JSON format'));
-      }
+      resolve(body);
     });
 
     req.on('error', (err: Error) => {
@@ -113,5 +101,20 @@ export const parseJsonBody = async <T = unknown>(
       reject(err);
     });
   });
+};
+
+export const parseJsonBody = async <T = unknown>(
+  req: IncomingMessage,
+  res?: ServerResponse
+): Promise<T | null> => {
+  const rawBody = await readRawBody(req, res);
+  if (!rawBody.trim()) {
+    return null;
+  }
+  try {
+    return JSON.parse(rawBody) as T;
+  } catch {
+    throw new Error('Invalid JSON format');
+  }
 };
 

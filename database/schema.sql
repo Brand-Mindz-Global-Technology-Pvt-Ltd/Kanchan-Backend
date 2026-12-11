@@ -225,16 +225,21 @@ CREATE TABLE IF NOT EXISTS orders (
   total_amount DECIMAL(10, 2) NOT NULL,
   payment_method ENUM('online', 'cod') NOT NULL DEFAULT 'cod',
   payment_status ENUM('pending', 'paid', 'failed', 'refunded') NOT NULL DEFAULT 'pending',
-  order_status ENUM('pending', 'processing', 'shipped', 'delivered', 'cancelled') NOT NULL DEFAULT 'pending',
+  transaction_id VARCHAR(128) NULL DEFAULT NULL,
+  merchant_transaction_id VARCHAR(128) NULL DEFAULT NULL,
+  payment_collected_at TIMESTAMP NULL DEFAULT NULL,
+  order_status ENUM('pending', 'confirmed', 'processing', 'shipped', 'delivered', 'cancelled', 'payment_failed') NOT NULL DEFAULT 'pending',
   order_date DATE NOT NULL,
   stock_restored TINYINT(1) NOT NULL DEFAULT 0,
   created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
   updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
   PRIMARY KEY (id),
   UNIQUE KEY uq_orders_order_number (order_number),
+  UNIQUE KEY uq_orders_merchant_transaction_id (merchant_transaction_id),
   KEY idx_orders_customer_id (customer_id),
   KEY idx_orders_order_status (order_status),
   KEY idx_orders_payment_status (payment_status),
+  KEY idx_orders_transaction_id (transaction_id),
   KEY idx_orders_order_date (order_date),
   KEY idx_orders_created_at (created_at),
   KEY idx_orders_delivery_address_id (delivery_address_id),
@@ -277,6 +282,54 @@ CREATE TABLE IF NOT EXISTS order_items (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- -----------------------------------------------------------------------------
+-- 11B. PAYMENTS TABLE (Prepared for PhonePe Online Payment Gateway)
+-- -----------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS payments (
+  id VARCHAR(64) NOT NULL,
+  order_id VARCHAR(64) NULL,
+  customer_id VARCHAR(64) NOT NULL,
+  delivery_address_id VARCHAR(64) NOT NULL,
+  provider VARCHAR(40) NOT NULL DEFAULT 'phonepe',
+  merchant_transaction_id VARCHAR(128) NOT NULL,
+  phonepe_order_id VARCHAR(128) NULL DEFAULT NULL,
+  gateway_transaction_id VARCHAR(128) NULL DEFAULT NULL,
+  idempotency_key VARCHAR(128) NULL DEFAULT NULL,
+  subtotal DECIMAL(10, 2) NOT NULL,
+  total_savings DECIMAL(10, 2) NOT NULL DEFAULT 0.00,
+  delivery_fee DECIMAL(10, 2) NOT NULL DEFAULT 0.00,
+  total_amount DECIMAL(10, 2) NOT NULL,
+  amount_paise BIGINT UNSIGNED NOT NULL,
+  currency VARCHAR(10) NOT NULL DEFAULT 'INR',
+  status ENUM('initiated', 'pending', 'paid', 'failed', 'refunded') NOT NULL DEFAULT 'initiated',
+  checkout_url VARCHAR(1000) NULL DEFAULT NULL,
+  checkout_expires_at TIMESTAMP NULL DEFAULT NULL,
+  items_snapshot_json JSON NOT NULL,
+  delivery_address_snapshot_json JSON NULL,
+  gateway_response_json JSON NULL,
+  last_verified_state VARCHAR(64) NULL DEFAULT NULL,
+  failure_reason VARCHAR(255) NULL DEFAULT NULL,
+  last_callback_at TIMESTAMP NULL DEFAULT NULL,
+  verified_at TIMESTAMP NULL DEFAULT NULL,
+  finalized_at TIMESTAMP NULL DEFAULT NULL,
+  created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  PRIMARY KEY (id),
+  UNIQUE KEY uq_payments_order_id (order_id),
+  UNIQUE KEY uq_payments_merchant_transaction_id (merchant_transaction_id),
+  UNIQUE KEY uq_payments_customer_idempotency (customer_id, idempotency_key),
+  KEY idx_payments_customer_id (customer_id),
+  KEY idx_payments_status (status),
+  KEY idx_payments_phonepe_order_id (phonepe_order_id),
+  KEY idx_payments_gateway_txn_id (gateway_transaction_id),
+  CONSTRAINT fk_payments_order
+    FOREIGN KEY (order_id) REFERENCES orders (id)
+    ON DELETE SET NULL ON UPDATE CASCADE,
+  CONSTRAINT fk_payments_customer
+    FOREIGN KEY (customer_id) REFERENCES customers (id)
+    ON DELETE RESTRICT ON UPDATE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- -----------------------------------------------------------------------------
 -- 12. ENQUIRIES TABLE
 -- Maps to: Enquiry (Kanchan-Frontend/src/types/admin.ts) & ContactFormSection
 -- -----------------------------------------------------------------------------
@@ -297,4 +350,3 @@ CREATE TABLE IF NOT EXISTS enquiries (
   KEY idx_enquiries_email (email),
   KEY idx_enquiries_created_at (created_at)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
-

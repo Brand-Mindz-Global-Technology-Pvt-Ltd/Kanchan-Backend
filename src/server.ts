@@ -10,6 +10,7 @@ import { handleAdminRoutes } from './routes/admin.routes.ts';
 import { handleEnquiryRoutes } from './routes/enquiry.routes.ts';
 import { handleAddressRoutes } from './routes/address.routes.ts';
 import { handleOrderRoutes } from './routes/order.routes.ts';
+import { handlePaymentRoutes } from './routes/payment.routes.ts';
 import { handleUploadRoutes } from './routes/upload.routes.ts';
 import { testDbConnection } from './config/db.ts';
 
@@ -102,6 +103,11 @@ const server = http.createServer(async (req: IncomingMessage, res: ServerRespons
 
     // Handle order routes (/api/orders, /api/orders/:id, /api/orders/:id/cancel)
     if (await handleOrderRoutes(req, res, url)) {
+      return;
+    }
+
+    // Handle payment preparation routes (/api/payments/online/prepare)
+    if (await handlePaymentRoutes(req, res, url)) {
       return;
     }
 

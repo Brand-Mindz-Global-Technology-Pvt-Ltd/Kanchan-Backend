@@ -2,14 +2,30 @@ import type { CustomerAddress } from './address.types.ts';
 
 export type PaymentMethod = 'online' | 'cod';
 export type PaymentStatus = 'pending' | 'paid' | 'failed' | 'refunded';
-export type OrderStatus = 'pending' | 'processing' | 'shipped' | 'delivered' | 'cancelled';
+export type OrderStatus =
+  | 'pending'
+  | 'confirmed'
+  | 'processing'
+  | 'shipped'
+  | 'delivered'
+  | 'cancelled'
+  | 'payment_failed';
+
+export const PAYMENT_STATUSES: readonly PaymentStatus[] = [
+  'pending',
+  'paid',
+  'failed',
+  'refunded',
+] as const;
 
 export const ORDER_STATUSES: readonly OrderStatus[] = [
   'pending',
+  'confirmed',
   'processing',
   'shipped',
   'delivered',
   'cancelled',
+  'payment_failed',
 ] as const;
 
 export interface OrderItem {
@@ -52,6 +68,9 @@ export interface Order {
   totalAmount: number; // subtotal + deliveryFee
   paymentMethod: PaymentMethod;
   paymentStatus: PaymentStatus;
+  transactionId?: string | undefined;
+  merchantTransactionId?: string | undefined;
+  paymentCollectedAt?: string | undefined;
   orderStatus: OrderStatus;
   orderDate: string; // YYYY-MM-DD
   stockRestored: boolean; // Flag to guarantee stock is restored exactly once upon cancellation
@@ -76,4 +95,22 @@ export interface CreateOrderInput {
 
 export interface UpdateOrderStatusInput {
   status: OrderStatus;
+}
+
+export interface UpdateOrderPaymentStatusInput {
+  paymentStatus: 'paid';
+}
+
+export interface CheckoutPricingSummary {
+  customerId: string;
+  items: OrderItem[];
+  itemCount: number;
+  subtotal: number;
+  totalSavings: number;
+  discount: number;
+  deliveryFee: number;
+  isFreeShipping: boolean;
+  freeShippingThreshold: number;
+  totalPayable: number;
+  currency: 'INR';
 }

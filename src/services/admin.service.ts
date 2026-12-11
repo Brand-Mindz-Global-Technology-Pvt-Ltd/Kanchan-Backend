@@ -226,25 +226,39 @@ export async function getDashboardMetrics(): Promise<AdminDashboardData> {
     paymentStatus: String(r.payment_status),
   }));
 
-  // 3. Top 5 best selling products using actual order_items quantities (excluding cancelled orders)
+  // 3. Top 3 best-selling products from eligible completed sales.
   const [bestSellerRows] = await pool.query<RowDataPacket[]>(`
-    SELECT 
-      oi.product_id,
-      oi.product_name,
+    SELECT
+      sales.product_id,
+      COALESCE(p.name, sales.historical_product_name) AS product_name,
       COALESCE(p.category, 'General') AS category,
-      COALESCE(p.price, CONCAT('₹', oi.price)) AS price,
-      COALESCE(p.image, oi.image) AS image,
-      CAST(SUM(oi.quantity) AS UNSIGNED) AS total_sold_quantity,
-      COALESCE(SUM(oi.total_price), 0) AS total_sold_revenue
-    FROM order_items oi
-    JOIN orders o ON oi.order_id = o.id
-    LEFT JOIN products p ON oi.product_id = p.id
-    WHERE o.order_status != 'cancelled'
-    GROUP BY oi.product_id, oi.product_name, p.category, p.price, p.image, oi.price, oi.image
-    ORDER BY total_sold_quantity DESC
-    LIMIT 5
+      COALESCE(p.price, sales.historical_price) AS price,
+      COALESCE(p.image, sales.historical_image) AS image,
+      sales.total_sold_quantity,
+      sales.total_sold_revenue
+    FROM (
+      SELECT
+        oi.product_id,
+        MIN(oi.product_name) AS historical_product_name,
+        MIN(oi.price) AS historical_price,
+        MIN(oi.image) AS historical_image,
+        CAST(SUM(oi.quantity) AS UNSIGNED) AS total_sold_quantity,
+        COALESCE(SUM(oi.total_price), 0) AS total_sold_revenue
+      FROM order_items oi
+      JOIN orders o ON oi.order_id = o.id
+      WHERE o.order_status NOT IN ('pending', 'cancelled', 'payment_failed')
+        AND o.payment_status NOT IN ('failed', 'refunded')
+        AND (
+          (o.payment_method = 'online' AND o.payment_status = 'paid')
+          OR
+          (o.payment_method = 'cod' AND o.order_status = 'delivered')
+        )
+      GROUP BY oi.product_id
+    ) AS sales
+    LEFT JOIN products p ON sales.product_id = p.id
+    ORDER BY sales.total_sold_quantity DESC, sales.product_id ASC
+    LIMIT 3
   `);
-
   const bestSellingProducts: DashboardBestSeller[] = bestSellerRows.map((r) => ({
     productId: String(r.product_id),
     name: String(r.product_name),
@@ -254,7 +268,6 @@ export async function getDashboardMetrics(): Promise<AdminDashboardData> {
     soldQuantity: Number(r.total_sold_quantity) || 0,
     totalRevenue: Number(Number(r.total_sold_revenue || 0).toFixed(2)),
   }));
-
   // 4. Last 14 days revenue timeline
   const [timelineRows] = await pool.query<RowDataPacket[]>(`
     SELECT 

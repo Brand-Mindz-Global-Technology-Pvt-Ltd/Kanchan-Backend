@@ -27,6 +27,19 @@ export const handleOrderRoutes = async (
     return true;
   }
 
+  // /api/orders/summary (Authoritative server-side checkout pricing preview)
+  if (pathname === '/api/orders/summary') {
+    if (method === 'GET') {
+      await orderController.getCheckoutSummary(req, res);
+      return true;
+    }
+    sendJson(res, 405, {
+      success: false,
+      error: `Method ${method} Not Allowed on /api/orders/summary`,
+    });
+    return true;
+  }
+
   // /api/orders/:id or /api/orders/:id/cancel
   if (pathname.startsWith('/api/orders/')) {
     const subPath = pathname.slice('/api/orders/'.length);
