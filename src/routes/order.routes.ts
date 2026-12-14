@@ -40,12 +40,24 @@ export const handleOrderRoutes = async (
     return true;
   }
 
-  // /api/orders/:id or /api/orders/:id/cancel
+  // /api/orders/:id, /api/orders/:id/cancel, or /api/orders/:id/invoice.pdf
   if (pathname.startsWith('/api/orders/')) {
     const subPath = pathname.slice('/api/orders/'.length);
     const parts = subPath.split('/');
 
     // Single segment: :id
+    if (parts.length === 2 && parts[1] === 'invoice.pdf' && parts[0]) {
+      const orderId = decodeURIComponent(parts[0]);
+      if (method === 'GET') {
+        await orderController.downloadInvoice(req, res, orderId);
+        return true;
+      }
+      sendJson(res, 405, {
+        success: false,
+        error: `Method ${method} Not Allowed on /api/orders/${orderId}/invoice.pdf`,
+      });
+      return true;
+    }
     if (parts.length === 1 && parts[0]) {
       const orderId = decodeURIComponent(parts[0]);
       if (method === 'GET') {

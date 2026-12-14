@@ -1,6 +1,7 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import * as adminController from '../controllers/admin.controller.ts';
 import { sendJson } from '../middleware/http.middleware.ts';
+import * as reviewController from '../controllers/review.controller.ts';
 
 export const handleAdminRoutes = async (
   req: IncomingMessage,
@@ -9,6 +10,15 @@ export const handleAdminRoutes = async (
 ): Promise<boolean> => {
   const pathname = url.pathname.replace(/\/+$/, '') || '/';
   const method = req.method?.toUpperCase();
+
+  if (pathname === '/api/admin/reviews/pending-count' && method === 'GET') { await reviewController.adminCount(req, res); return true; }
+  if (pathname === '/api/admin/reviews' && method === 'GET') { await reviewController.adminList(req, res, url); return true; }
+  if (pathname.startsWith('/api/admin/reviews/')) {
+    const parts = pathname.slice('/api/admin/reviews/'.length).split('/');
+    if (parts.length === 2 && parts[1] === 'approve' && method === 'POST') { await reviewController.moderate(req, res, decodeURIComponent(parts[0]!), 'approved'); return true; }
+    if (parts.length === 2 && parts[1] === 'reject' && method === 'POST') { await reviewController.moderate(req, res, decodeURIComponent(parts[0]!), 'rejected'); return true; }
+    if (parts.length === 1 && parts[0] && method === 'GET') { await reviewController.adminDetail(req, res, decodeURIComponent(parts[0]!)); return true; }
+  }
 
   // POST /api/admin/auth/login
   if (pathname === '/api/admin/auth/login') {

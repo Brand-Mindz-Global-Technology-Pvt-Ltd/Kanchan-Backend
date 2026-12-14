@@ -1,23 +1,27 @@
-{
-  "name": "kanchan-backend",
-  "version": "1.0.0",
-  "description": "",
-  "main": "dist/server.js",
-  "type": "module",
-  "scripts": {
-    "dev": "node --watch src/server.ts",
-    "build": "tsc",
-    "start": "node dist/server.js",
-    "typecheck": "tsc --noEmit"
-  },
-  "keywords": [],
-  "author": "",
-  "license": "ISC",
-  "dependencies": {
-    "@phonepe-pg/pg-sdk-node": "^2.0.6",
-    "@types/node": "^22.13.9",
-    "google-auth-library": "^11.3.4",
-    "mysql2": "^3.24.6",
-    "typescript": "^5.9.3"
-  }
+﻿{
+    "name":  "kanchan-backend",
+    "version":  "1.0.0",
+    "description":  "",
+    "main":  "dist/server.js",
+    "type":  "module",
+    "scripts":  {
+                    "dev":  "node --watch src/server.ts",
+                    "build":  "tsc",
+                    "start":  "node dist/server.js",
+                    "typecheck":  "tsc --noEmit"
+                },
+    "keywords":  [
+
+                 ],
+    "author":  "",
+    "license":  "ISC",
+    "dependencies":  {
+                         "@phonepe-pg/pg-sdk-node":  "^2.0.6",
+                         "@types/node":  "^22.13.9",
+                         "@types/pdfkit":  "^0.17.7",
+                         "google-auth-library":  "^11.3.4",
+                         "mysql2":  "^3.24.6",
+                         "pdfkit":  "^0.21.0",
+                         "typescript":  "^5.9.3"
+                     }
 }

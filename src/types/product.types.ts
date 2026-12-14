@@ -8,6 +8,7 @@ export interface Product {
   price: string;
   priceNumeric: number;
   rating: number;
+  reviewCount?: number | undefined;
   image: string;
   images?: string[] | undefined;
   category: string;

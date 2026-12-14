@@ -29,6 +29,7 @@ export const ORDER_STATUSES: readonly OrderStatus[] = [
 ] as const;
 
 export interface OrderItem {
+  id?: number | undefined;
   productId: string;
   productName: string;
   variant?: string | undefined;

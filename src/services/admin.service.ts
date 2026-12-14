@@ -25,6 +25,7 @@ import type {
 const adminsByEmail: Map<string, AdminRecord> = new Map();
 const adminsById: Map<string, AdminRecord> = new Map();
 const activeAdminSessions: Map<string, AdminSession> = new Map();
+const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 // Secure password hashing using Node.js native crypto scrypt with unique salt
 export function hashPassword(password: string): string {
@@ -69,11 +70,20 @@ export function toSafeAdmin(record: AdminRecord): SafeAdmin {
   };
 }
 
-// Seed initial admin from environment variables (or secure fallback defaults in dev)
-const seedInitialAdmin = (): void => {
-  const adminEmail = (process.env.ADMIN_EMAIL || 'admin@kanchan.com').trim().toLowerCase();
-  const adminPassword = process.env.ADMIN_PASSWORD || 'Admin@Kanchan2026';
-  const adminName = process.env.ADMIN_NAME || 'Kanchan Administrator';
+// Provision the initial in-memory admin only when explicit credentials are configured.
+// Missing configuration must never create a predictable administrator account.
+export const seedInitialAdmin = (): boolean => {
+  const adminEmail = (process.env.ADMIN_EMAIL || '').trim().toLowerCase();
+  const adminPassword = process.env.ADMIN_PASSWORD || '';
+  const adminName = (process.env.ADMIN_NAME || 'Kanchan Administrator').trim();
+
+  if (!adminEmail || !EMAIL_REGEX.test(adminEmail) || !adminPassword) {
+    return false;
+  }
+
+  if (adminsByEmail.has(adminEmail) || adminsById.has('admin-1')) {
+    return true;
+  }
 
   const adminRecord: AdminRecord = {
     id: 'admin-1',
@@ -86,6 +96,7 @@ const seedInitialAdmin = (): void => {
 
   adminsByEmail.set(adminEmail, adminRecord);
   adminsById.set(adminRecord.id, adminRecord);
+  return true;
 };
 
 seedInitialAdmin();

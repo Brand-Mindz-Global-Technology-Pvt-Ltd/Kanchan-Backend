@@ -12,6 +12,7 @@ import { handleAddressRoutes } from './routes/address.routes.ts';
 import { handleOrderRoutes } from './routes/order.routes.ts';
 import { handlePaymentRoutes } from './routes/payment.routes.ts';
 import { handleUploadRoutes } from './routes/upload.routes.ts';
+import { handleReviewRoutes } from './routes/review.routes.ts';
 import { testDbConnection } from './config/db.ts';
 
 try {
@@ -25,7 +26,7 @@ const PORT = Number(process.env.PORT) || 5000;
 export { setCorsHeaders, sendJson, parseJsonBody, PayloadTooLargeError };
 
 const server = http.createServer(async (req: IncomingMessage, res: ServerResponse) => {
-  setCorsHeaders(res);
+  setCorsHeaders(res, req.headers.origin);
 
   if (req.method === 'OPTIONS') {
     res.writeHead(204);
@@ -58,6 +59,10 @@ const server = http.createServer(async (req: IncomingMessage, res: ServerRespons
 
     // Handle upload and static file serving routes (/api/admin/uploads/categories, /uploads/categories/...)
     if (await handleUploadRoutes(req, res, url)) {
+      return;
+    }
+
+    if (await handleReviewRoutes(req, res, url)) {
       return;
     }
 

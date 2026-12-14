@@ -104,6 +104,7 @@ function parsePriceNumeric(priceStr?: string | number | null): number | undefine
 
 function mapRowToOrderItem(row: OrderItemRow): OrderItem {
   return {
+    id: Number(row.id),
     productId: row.product_id,
     productName: row.product_name,
     variant: row.variant ?? undefined,

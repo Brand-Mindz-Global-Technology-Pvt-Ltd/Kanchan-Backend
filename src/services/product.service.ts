@@ -3,6 +3,12 @@ import type { RowDataPacket, ResultSetHeader } from 'mysql2/promise';
 import { pool } from '../config/db.ts';
 import type { Product, CreateProductInput, UpdateProductInput } from '../types/product.types.ts';
 
+interface RatingRow extends RowDataPacket {
+  product_id: string;
+  average_rating: number | string;
+  review_count: number | string;
+}
+
 interface ProductRow extends RowDataPacket {
   id: string;
   name: string;
@@ -60,6 +66,29 @@ function mapRowToProduct(row: ProductRow): Product {
 
 // In-memory cache synced strictly after successful MySQL operations
 const productCache: Map<string, Product> = new Map();
+
+async function approvedRatings(productIds: string[]): Promise<Map<string, { rating: number; reviewCount: number }>> {
+  const result = new Map<string, { rating: number; reviewCount: number }>();
+  if (!productIds.length) return result;
+  try {
+    const [rows] = await pool.query<RatingRow[]>(
+      `SELECT product_id,
+              COALESCE(AVG(rating), 0) AS average_rating,
+              COUNT(*) AS review_count
+       FROM product_reviews
+       WHERE status = ?
+         AND product_id IN (${productIds.map(() => '?').join(',')})
+       GROUP BY product_id`,
+      ['approved', ...productIds]
+    );
+    for (const row of rows) {
+      result.set(String(row.product_id), { rating: Number(row.average_rating) || 0, reviewCount: Number(row.review_count) || 0 });
+    }
+  } catch (error) {
+    if ((error as { code?: string }).code !== 'ER_NO_SUCH_TABLE') throw error;
+  }
+  return result;
+}
 
 function normalizeCategory(cat: string): string {
   return cat.toLowerCase().replace(/[-\s]+/g, '');
@@ -135,6 +164,12 @@ export async function getAllProducts(category?: string): Promise<Product[]> {
     productCache.set(p.id, p);
   }
 
+  const ratings = await approvedRatings(list.map((p) => p.id));
+  for (const product of list) {
+    const aggregate = ratings.get(product.id);
+    product.rating = aggregate?.rating || 0;
+    (product as Product & { reviewCount?: number }).reviewCount = aggregate?.reviewCount || 0;
+  }
   return list;
 }
 
@@ -146,6 +181,10 @@ export async function getProductById(id: string): Promise<Product | undefined> {
     return undefined;
   }
   const p = mapRowToProduct(row);
+  const ratings = await approvedRatings([p.id]);
+  const aggregate = ratings.get(p.id);
+  p.rating = aggregate?.rating || 0;
+  (p as Product & { reviewCount?: number }).reviewCount = aggregate?.reviewCount || 0;
   productCache.set(p.id, p);
   return p;
 }
@@ -153,9 +192,9 @@ export async function getProductById(id: string): Promise<Product | undefined> {
 export async function createProduct(input: CreateProductInput): Promise<Product> {
   const id = `product-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
   const priceNumeric = input.priceNumeric ?? parsePriceNumeric(input.price);
-  const formattedPrice = input.price.startsWith('₹') ? input.price : `₹${input.price}`;
+  const formattedPrice = input.price.startsWith('â‚¹') ? input.price : `â‚¹${input.price}`;
   const originalPrice = input.originalPrice
-    ? (input.originalPrice.startsWith('₹') ? input.originalPrice : `₹${input.originalPrice}`)
+    ? (input.originalPrice.startsWith('â‚¹') ? input.originalPrice : `â‚¹${input.originalPrice}`)
     : formattedPrice;
 
   const validatedCat = await validateAndGetCategory(input.category);
@@ -169,8 +208,8 @@ export async function createProduct(input: CreateProductInput): Promise<Product>
     originalPrice,
     price: formattedPrice,
     priceNumeric,
-    rating: input.rating ?? 4.5,
-    image: input.image || '/src/assets/products/img-1.png',
+    rating: 0,
+    image: input.image || "",
     images: input.images,
     category: validatedCat.name,
     light: input.light || 'indirect',
@@ -227,7 +266,7 @@ export async function updateProduct(id: string, input: UpdateProductInput): Prom
   }
 
   const updatedPrice = input.price !== undefined
-    ? (input.price.startsWith('₹') ? input.price : `₹${input.price}`)
+    ? (input.price.startsWith('â‚¹') ? input.price : `â‚¹${input.price}`)
     : existing.price;
 
   const updatedPriceNumeric = input.priceNumeric !== undefined
@@ -241,11 +280,11 @@ export async function updateProduct(id: string, input: UpdateProductInput): Prom
     badge: input.badge !== undefined ? input.badge : existing.badge,
     badgeBg: input.badgeBg !== undefined ? input.badgeBg : existing.badgeBg,
     originalPrice: input.originalPrice !== undefined
-      ? (input.originalPrice.startsWith('₹') ? input.originalPrice : `₹${input.originalPrice}`)
+      ? (input.originalPrice.startsWith('â‚¹') ? input.originalPrice : `â‚¹${input.originalPrice}`)
       : existing.originalPrice,
     price: updatedPrice,
     priceNumeric: updatedPriceNumeric,
-    rating: input.rating !== undefined ? input.rating : existing.rating,
+    rating: 0,
     image: input.image !== undefined ? input.image : existing.image,
     images: input.images !== undefined ? input.images : existing.images,
     category: categoryName,

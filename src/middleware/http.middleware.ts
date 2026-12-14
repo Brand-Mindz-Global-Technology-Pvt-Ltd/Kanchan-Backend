@@ -10,8 +10,25 @@ export class PayloadTooLargeError extends Error {
   }
 }
 
-export const setCorsHeaders = (res: ServerResponse): void => {
-  res.setHeader('Access-Control-Allow-Origin', '*');
+const CORS_ALLOWLIST = new Set([
+  'http://localhost:3000',
+  'http://localhost:5173',
+  'https://organicterracegarden.com',
+]);
+
+export function getCorsOrigin(origin: string | undefined): string | undefined {
+  if (!origin) return undefined;
+  if (CORS_ALLOWLIST.has(origin)) return origin;
+  const configuredFrontendUrl = (process.env.FRONTEND_URL || '').replace(/\/+$/, '');
+  return configuredFrontendUrl === origin ? origin : undefined;
+}
+
+export const setCorsHeaders = (res: ServerResponse, origin?: string): void => {
+  const allowedOrigin = getCorsOrigin(origin);
+  if (allowedOrigin) {
+    res.setHeader('Access-Control-Allow-Origin', allowedOrigin);
+    res.setHeader('Vary', 'Origin');
+  }
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, PATCH, OPTIONS');
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, Idempotency-Key');
 };
