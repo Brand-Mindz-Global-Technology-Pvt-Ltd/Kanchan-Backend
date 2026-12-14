@@ -30,6 +30,42 @@ interface ProductRow extends RowDataPacket {
   updated_at?: Date;
 }
 
+
+const RUPEE_SYMBOL = "\u20B9";
+
+export function normalizePrice(value: string): string {
+  const numericText = value.trim().replaceAll(RUPEE_SYMBOL, '').trim();
+  if (!/^\d+(?:\.\d+)?$/.test(numericText)) {
+    throw new Error('Price must be a valid positive number');
+  }
+
+  const numericValue = Number(numericText);
+  if (!Number.isFinite(numericValue) || numericValue <= 0) {
+    throw new Error('Price must be a valid positive number');
+  }
+
+  return `${RUPEE_SYMBOL}${numericText}`;
+}
+
+
+export function normalizeCreateProductPrices(input: Pick<CreateProductInput, 'price' | 'originalPrice' | 'priceNumeric'>): { price: string; originalPrice: string; priceNumeric: number } {
+  const price = normalizePrice(input.price);
+  return {
+    price,
+    originalPrice: input.originalPrice ? normalizePrice(input.originalPrice) : price,
+    priceNumeric: input.priceNumeric ?? parsePriceNumeric(input.price),
+  };
+}
+
+
+export function normalizeUpdatedProductPrices(input: Pick<UpdateProductInput, 'price' | 'originalPrice' | 'priceNumeric'>, existing: Pick<Product, 'price' | 'originalPrice' | 'priceNumeric'>): { price: string; originalPrice: string; priceNumeric: number } {
+  return {
+    price: input.price !== undefined ? normalizePrice(input.price) : existing.price,
+    originalPrice: input.originalPrice !== undefined ? normalizePrice(input.originalPrice) : existing.originalPrice,
+    priceNumeric: input.priceNumeric !== undefined ? input.priceNumeric : (input.price !== undefined ? parsePriceNumeric(input.price) : existing.priceNumeric),
+  };
+}
+
 function mapRowToProduct(row: ProductRow): Product {
   let imagesArr: string[] | undefined = undefined;
   if (row.images) {
@@ -191,14 +227,10 @@ export async function getProductById(id: string): Promise<Product | undefined> {
 
 export async function createProduct(input: CreateProductInput): Promise<Product> {
   const id = `product-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
-  const priceNumeric = input.priceNumeric ?? parsePriceNumeric(input.price);
-  const formattedPrice = input.price.startsWith('â‚¹') ? input.price : `â‚¹${input.price}`;
-  const originalPrice = input.originalPrice
-    ? (input.originalPrice.startsWith('â‚¹') ? input.originalPrice : `â‚¹${input.originalPrice}`)
-    : formattedPrice;
+  const normalizedPrices = normalizeCreateProductPrices(input);
+  const { price: formattedPrice, originalPrice, priceNumeric } = normalizedPrices;
 
   const validatedCat = await validateAndGetCategory(input.category);
-
   const newProduct: Product = {
     id,
     name: input.name.trim(),
@@ -265,23 +297,15 @@ export async function updateProduct(id: string, input: UpdateProductInput): Prom
     categoryName = validatedCat.name;
   }
 
-  const updatedPrice = input.price !== undefined
-    ? (input.price.startsWith('â‚¹') ? input.price : `â‚¹${input.price}`)
-    : existing.price;
-
-  const updatedPriceNumeric = input.priceNumeric !== undefined
-    ? input.priceNumeric
-    : (input.price !== undefined ? parsePriceNumeric(input.price) : existing.priceNumeric);
-
+  const normalizedPrices = normalizeUpdatedProductPrices(input, existing);
+  const { price: updatedPrice, originalPrice: updatedOriginalPrice, priceNumeric: updatedPriceNumeric } = normalizedPrices;
   const updated: Product = {
     id: existing.id,
     name: input.name !== undefined ? input.name.trim() : existing.name,
     subtitle: input.subtitle !== undefined ? input.subtitle.trim() : existing.subtitle,
     badge: input.badge !== undefined ? input.badge : existing.badge,
     badgeBg: input.badgeBg !== undefined ? input.badgeBg : existing.badgeBg,
-    originalPrice: input.originalPrice !== undefined
-      ? (input.originalPrice.startsWith('â‚¹') ? input.originalPrice : `â‚¹${input.originalPrice}`)
-      : existing.originalPrice,
+    originalPrice: updatedOriginalPrice,
     price: updatedPrice,
     priceNumeric: updatedPriceNumeric,
     rating: 0,
