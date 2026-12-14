@@ -10,13 +10,63 @@ export const handleCustomerRoutes = async (
   const pathname = url.pathname;
   const method = req.method?.toUpperCase();
 
-  // POST /api/auth/register
+  // POST /api/auth/register (OTP verification required)
   if (pathname === '/api/auth/register') {
     if (method === 'POST') {
       await customerController.register(req, res);
       return true;
     }
     sendJson(res, 405, { success: false, error: `Method ${method} Not Allowed on /api/auth/register` });
+    return true;
+  }
+
+  // POST /api/auth/register/request-otp
+  if (pathname === '/api/auth/register/request-otp') {
+    if (method === 'POST') {
+      await customerController.requestRegistrationOtp(req, res);
+      return true;
+    }
+    sendJson(res, 405, { success: false, error: `Method ${method} Not Allowed on /api/auth/register/request-otp` });
+    return true;
+  }
+
+  // POST /api/auth/register/verify-otp
+  if (pathname === '/api/auth/register/verify-otp') {
+    if (method === 'POST') {
+      await customerController.verifyRegistrationOtp(req, res);
+      return true;
+    }
+    sendJson(res, 405, { success: false, error: `Method ${method} Not Allowed on /api/auth/register/verify-otp` });
+    return true;
+  }
+
+  // POST /api/auth/forgot-password/request-otp
+  if (pathname === '/api/auth/forgot-password/request-otp') {
+    if (method === 'POST') {
+      await customerController.requestPasswordResetOtp(req, res);
+      return true;
+    }
+    sendJson(res, 405, { success: false, error: `Method ${method} Not Allowed on /api/auth/forgot-password/request-otp` });
+    return true;
+  }
+
+  // POST /api/auth/forgot-password/verify-otp
+  if (pathname === '/api/auth/forgot-password/verify-otp') {
+    if (method === 'POST') {
+      await customerController.verifyPasswordResetOtp(req, res);
+      return true;
+    }
+    sendJson(res, 405, { success: false, error: `Method ${method} Not Allowed on /api/auth/forgot-password/verify-otp` });
+    return true;
+  }
+
+  // POST /api/auth/forgot-password/reset
+  if (pathname === '/api/auth/forgot-password/reset') {
+    if (method === 'POST') {
+      await customerController.resetPasswordWithOtp(req, res);
+      return true;
+    }
+    sendJson(res, 405, { success: false, error: `Method ${method} Not Allowed on /api/auth/forgot-password/reset` });
     return true;
   }
 

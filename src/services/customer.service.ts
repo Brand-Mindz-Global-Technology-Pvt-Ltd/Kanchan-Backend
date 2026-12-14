@@ -9,11 +9,13 @@ import type {
   CustomerRecord,
   AuthSession,
   RegisterCustomerInput,
+  RequestRegistrationOtpInput,
   LoginCustomerInput,
   UpdateCustomerProfileInput,
   AuthResponseData,
   VerifiedGoogleProfile,
 } from '../types/customer.types.ts';
+import * as otpService from './otp.service.ts';
 
 interface CustomerRow extends RowDataPacket {
   id: string;
@@ -154,50 +156,16 @@ export function toSafeCustomer(record: CustomerRecord): SafeCustomer {
   };
 }
 
-// Seed initial in-memory demo customer matching frontend ShopContext Aditi Sharma
-const initialDemoRecord: CustomerRecord = {
-  id: 'customer-1',
-  fullName: 'Aditi Sharma',
-  email: 'aditi@kanchan.com',
-  mobileNumber: '+91 98451 23456',
-  gender: 'female',
-  address: '#402, Green Meadows Enclave, HSR Layout, Bangalore',
-  passwordHash: hashPassword('Kanchan@123'),
-  createdAt: new Date().toISOString(),
-};
-syncCustomerCache(initialDemoRecord);
-
 let isSeeded = false;
 
 /**
- * Ensures initial verified demo customer is seeded into MySQL when the customers table is empty.
+ * Loads customers and active sessions from MySQL without seeding demo records.
  * Synchronizes active sessions and customer maps from the database.
  */
 export async function ensureCustomersSeeded(): Promise<void> {
   if (isSeeded) return;
 
   try {
-    const [countRows] = await pool.query<RowDataPacket[]>('SELECT COUNT(*) as count FROM customers');
-    const count = Number(countRows[0]?.['count']) || 0;
-
-    if (count === 0) {
-      await pool.query<ResultSetHeader>(
-        `INSERT INTO customers (id, full_name, email, password_hash, mobile_number, gender, address, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-         ON DUPLICATE KEY UPDATE id=id`,
-        [
-          initialDemoRecord.id,
-          initialDemoRecord.fullName,
-          initialDemoRecord.email,
-          initialDemoRecord.passwordHash,
-          initialDemoRecord.mobileNumber,
-          initialDemoRecord.gender,
-          initialDemoRecord.address,
-          new Date(),
-        ]
-      );
-    }
-
     // Refresh customers from MySQL using schema-compatible base columns
     const [allCustomers] = await pool.query<CustomerRow[]>(`SELECT ${BASE_CUSTOMER_SELECT_COLUMNS} FROM customers`);
     customersById.clear();
@@ -433,6 +401,7 @@ export function loginCustomer(input: LoginCustomerInput): Promise<AuthResponseDa
 }
 
 const ALLOWED_GOOGLE_ISSUERS = new Set(['https://accounts.google.com', 'accounts.google.com']);
+const GOOGLE_TOKEN_VERIFY_TIMEOUT_MS = 10_000;
 let googleOAuthClient: OAuth2Client | null = null;
 let cachedGoogleClientId: string | null = null;
 
@@ -442,7 +411,13 @@ function getGoogleOAuthClient(): { client: OAuth2Client; clientId: string } {
     throw new Error('GOOGLE_AUTH_NOT_CONFIGURED: GOOGLE_CLIENT_ID is not configured on the server');
   }
   if (!googleOAuthClient || cachedGoogleClientId !== clientId) {
-    googleOAuthClient = new OAuth2Client(clientId);
+    googleOAuthClient = new OAuth2Client({
+      clientId,
+      transporterOptions: {
+        timeout: GOOGLE_TOKEN_VERIFY_TIMEOUT_MS,
+        retry: false,
+      },
+    });
     cachedGoogleClientId = clientId;
   }
   return { client: googleOAuthClient, clientId };
@@ -456,6 +431,8 @@ export async function verifyGoogleIdToken(idToken: string): Promise<VerifiedGoog
 
   const { client, clientId } = getGoogleOAuthClient();
 
+  const verificationStartedAt = Date.now();
+  console.info('[GoogleAuth] token verification started');
   let ticket;
   try {
     ticket = await client.verifyIdToken({
@@ -464,6 +441,10 @@ export async function verifyGoogleIdToken(idToken: string): Promise<VerifiedGoog
     });
   } catch {
     throw new Error('INVALID_GOOGLE_TOKEN: Google ID token verification failed');
+  } finally {
+    console.info(
+      `[GoogleAuth] token verification completed in ${Date.now() - verificationStartedAt}ms`
+    );
   }
 
   const payload = ticket.getPayload();
@@ -515,6 +496,7 @@ export async function loginWithGoogle(idToken: string): Promise<AuthResponseData
   let resolvedRecord: CustomerRecord | null = null;
 
   // Fast path: lock-free lookup when an already-verified Google account signs in again
+  const lookupStartedAt = Date.now();
   try {
     const [fastRows] = await pool.query<CustomerRow[]>(
       `SELECT ${GOOGLE_CUSTOMER_SELECT_COLUMNS}
@@ -528,6 +510,9 @@ export async function loginWithGoogle(idToken: string): Promise<AuthResponseData
     if (existingGoogleCustomer && Boolean(existingGoogleCustomer.email_verified)) {
       resolvedRecord = mapRowToCustomerRecord(existingGoogleCustomer);
     }
+    console.info(
+      `[GoogleAuth] customer lookup completed in ${Date.now() - lookupStartedAt}ms`
+    );
   } catch (error: unknown) {
     const err = error as { code?: string; errno?: number };
     if (err?.code === 'ER_BAD_FIELD_ERROR' || err?.errno === 1054) {
@@ -540,7 +525,12 @@ export async function loginWithGoogle(idToken: string): Promise<AuthResponseData
 
   if (!resolvedRecord) {
     for (let attempt = 0; attempt < 2; attempt++) {
+      const connectionStartedAt = Date.now();
       const connection = await pool.getConnection();
+      console.info(
+        `[GoogleAuth] database connection acquired in ${Date.now() - connectionStartedAt}ms`
+      );
+      const transactionStartedAt = Date.now();
       let committed = false;
 
       try {
@@ -567,6 +557,9 @@ export async function loginWithGoogle(idToken: string): Promise<AuthResponseData
 
           await connection.commit();
           committed = true;
+          console.info(
+            `[GoogleAuth] transaction completed in ${Date.now() - transactionStartedAt}ms`
+          );
 
           resolvedRecord = mapRowToCustomerRecord({
             ...matchedBySub,
@@ -603,6 +596,9 @@ export async function loginWithGoogle(idToken: string): Promise<AuthResponseData
 
           await connection.commit();
           committed = true;
+          console.info(
+            `[GoogleAuth] transaction completed in ${Date.now() - transactionStartedAt}ms`
+          );
 
           resolvedRecord = mapRowToCustomerRecord({
             ...matchedByEmail,
@@ -625,6 +621,9 @@ export async function loginWithGoogle(idToken: string): Promise<AuthResponseData
 
         await connection.commit();
         committed = true;
+        console.info(
+          `[GoogleAuth] transaction completed in ${Date.now() - transactionStartedAt}ms`
+        );
 
         resolvedRecord = {
           id: newId,
@@ -675,7 +674,12 @@ export async function loginWithGoogle(idToken: string): Promise<AuthResponseData
     }
   }
 
-  return persistCustomerSession(safeCustomer);
+  const sessionStartedAt = Date.now();
+  const authData = await persistCustomerSession(safeCustomer);
+  console.info(
+    `[GoogleAuth] session creation completed in ${Date.now() - sessionStartedAt}ms`
+  );
+  return authData;
 }
 
 export function verifySessionToken(token: string): (Promise<SafeCustomer | undefined> & SafeCustomer) | undefined {
@@ -906,4 +910,264 @@ export function getAllCustomers(search?: string): Promise<AdminCustomer[]> & Adm
   })();
 
   return Object.assign(promise, cachedList) as any;
+}
+
+const nonExistentForgotCooldowns: Map<string, number> = new Map();
+
+export async function requestRegistrationOtp(
+  input: RequestRegistrationOtpInput
+): Promise<otpService.RequestEmailOtpResult & { email: string }> {
+  await ensureCustomersSeeded();
+
+  const normalizedEmail = input.email.trim().toLowerCase();
+  const [existing] = await pool.query<RowDataPacket[]>(
+    'SELECT id FROM customers WHERE LOWER(email) = LOWER(?) LIMIT 1',
+    [normalizedEmail]
+  );
+
+  if (existing.length > 0) {
+    throw new Error(
+      `EMAIL_ALREADY_EXISTS: An account with email '${normalizedEmail}' already exists`
+    );
+  }
+
+  const passwordHash = hashPassword(input.password);
+  const otpResult = await otpService.requestEmailOtp({
+    email: normalizedEmail,
+    purpose: 'register',
+    customerId: null,
+    pendingPayload: {
+      fullName: input.fullName.trim(),
+      email: normalizedEmail,
+      passwordHash,
+      mobileNumber: input.mobileNumber?.trim() || undefined,
+      gender: input.gender?.trim() || undefined,
+      address: input.address?.trim() || undefined,
+    },
+    fullNameForEmail: input.fullName.trim(),
+  });
+
+  return {
+    email: normalizedEmail,
+    ...otpResult,
+  };
+}
+
+export async function verifyRegistrationOtpAndCreateCustomer(params: {
+  email: string;
+  otp: string;
+}): Promise<AuthResponseData> {
+  await ensureCustomersSeeded();
+
+  const normalizedEmail = params.email.trim().toLowerCase();
+
+  const createdRecord = await otpService.verifyAndConsumeOtpInTransaction({
+    email: normalizedEmail,
+    purpose: 'register',
+    otp: params.otp,
+    onVerified: async (connection, otpRow) => {
+      const pending = otpService.parsePendingRegistrationPayload(
+        otpRow.pending_payload_json
+      );
+      if (!pending) {
+        throw new Error(
+          'REGISTRATION_PAYLOAD_MISSING: Pending registration details are unavailable. Please restart signup.'
+        );
+      }
+
+      const [existing] = await connection.query<RowDataPacket[]>(
+        'SELECT id FROM customers WHERE LOWER(email) = LOWER(?) LIMIT 1 FOR UPDATE',
+        [normalizedEmail]
+      );
+      if (existing.length > 0) {
+        throw new Error(
+          `EMAIL_ALREADY_EXISTS: An account with email '${normalizedEmail}' already exists`
+        );
+      }
+
+      const newId = `cust-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
+      const createdAtDate = new Date();
+
+      await connection.query<ResultSetHeader>(
+        `INSERT INTO customers (
+          id, full_name, email, password_hash, google_sub, auth_provider, email_verified,
+          mobile_number, gender, address, created_at
+        ) VALUES (?, ?, ?, ?, NULL, 'local', 1, ?, ?, ?, ?)`,
+        [
+          newId,
+          pending.fullName,
+          normalizedEmail,
+          pending.passwordHash,
+          pending.mobileNumber ?? null,
+          pending.gender ?? null,
+          pending.address ?? null,
+          createdAtDate,
+        ]
+      );
+
+      const record: CustomerRecord = {
+        id: newId,
+        fullName: pending.fullName,
+        email: normalizedEmail,
+        authProvider: 'local',
+        emailVerified: true,
+        mobileNumber: pending.mobileNumber,
+        gender: pending.gender,
+        address: pending.address,
+        passwordHash: pending.passwordHash,
+        createdAt: createdAtDate.toISOString(),
+      };
+
+      return record;
+    },
+  });
+
+  syncCustomerCache(createdRecord);
+  const safeCustomer = toSafeCustomer(createdRecord);
+  return persistCustomerSession(safeCustomer);
+}
+
+export async function requestPasswordResetOtp(
+  email: string
+): Promise<{
+  expiresInSeconds: number;
+  resendCooldownSeconds: number;
+  resendAvailableAt: string;
+  expiresAt: string;
+}> {
+  await ensureCustomersSeeded();
+
+  const normalizedEmail = email.trim().toLowerCase();
+
+  const [rows] = await pool.query<CustomerRow[]>(
+    `SELECT ${BASE_CUSTOMER_SELECT_COLUMNS}
+     FROM customers
+     WHERE LOWER(email) = LOWER(?)
+     LIMIT 1`,
+    [normalizedEmail]
+  );
+
+  const customer = rows[0];
+  if (!customer) {
+    // Validate config/migration readiness and enforce identical 60s cooldown window
+    // without creating DB rows or leaking whether the email is registered.
+    const schemaReady = await otpService.hasPasswordResetOtpsTable();
+    if (!schemaReady) {
+      throw new Error(
+        'MIGRATION_REQUIRED: Email OTP functionality requires database migration 003 (password_reset_otps table).'
+      );
+    }
+    otpService.getOtpHmacSecret();
+
+    const nowMs = Date.now();
+    const prevAvailableMs = nonExistentForgotCooldowns.get(normalizedEmail) || 0;
+    if (prevAvailableMs > nowMs) {
+      const retryAfterSeconds = Math.ceil((prevAvailableMs - nowMs) / 1000);
+      throw new Error(
+        `OTP_COOLDOWN_ACTIVE:${retryAfterSeconds}:Please wait ${retryAfterSeconds} seconds before requesting a new verification code.`
+      );
+    }
+    const nextResendMs = nowMs + otpService.OTP_RESEND_COOLDOWN_SECONDS * 1000;
+    const nextExpiryMs = nowMs + otpService.OTP_EXPIRY_SECONDS * 1000;
+    nonExistentForgotCooldowns.set(normalizedEmail, nextResendMs);
+
+    return {
+      expiresInSeconds: otpService.OTP_EXPIRY_SECONDS,
+      resendCooldownSeconds: otpService.OTP_RESEND_COOLDOWN_SECONDS,
+      resendAvailableAt: new Date(nextResendMs).toISOString(),
+      expiresAt: new Date(nextExpiryMs).toISOString(),
+    };
+  }
+
+  const otpResult = await otpService.requestEmailOtp({
+    email: normalizedEmail,
+    purpose: 'forgot_password',
+    customerId: customer.id,
+    fullNameForEmail: customer.full_name,
+  });
+
+  return {
+    expiresInSeconds: otpResult.expiresInSeconds,
+    resendCooldownSeconds: otpResult.resendCooldownSeconds,
+    resendAvailableAt: otpResult.resendAvailableAt,
+    expiresAt: otpResult.expiresAt,
+  };
+}
+
+export async function verifyPasswordResetOtp(params: {
+  email: string;
+  otp: string;
+}): Promise<{ resetToken: string; expiresAt: string }> {
+  await ensureCustomersSeeded();
+  return otpService.verifyPasswordResetOtpAndIssueToken(params);
+}
+
+export async function resetPasswordWithVerifiedToken(params: {
+  email: string;
+  resetToken: string;
+  newPassword: string;
+}): Promise<SafeCustomer> {
+  await ensureCustomersSeeded();
+
+  const normalizedEmail = params.email.trim().toLowerCase();
+  const nextPasswordHash = hashPassword(params.newPassword);
+
+  const updatedRecord = await otpService.consumeResetTokenInTransaction({
+    email: normalizedEmail,
+    resetToken: params.resetToken,
+    onAuthorized: async (connection) => {
+      const [rows] = await connection.query<CustomerRow[]>(
+        `SELECT ${GOOGLE_CUSTOMER_SELECT_COLUMNS}
+         FROM customers
+         WHERE LOWER(email) = LOWER(?)
+         LIMIT 1
+         FOR UPDATE`,
+        [normalizedEmail]
+      );
+
+      const existing = rows[0];
+      if (!existing) {
+        throw new Error(
+          'CUSTOMER_NOT_FOUND: No account found for the specified email address'
+        );
+      }
+
+      const nextProvider: AuthProvider =
+        existing.auth_provider === 'google' || existing.google_sub
+          ? 'both'
+          : existing.auth_provider || 'local';
+
+      await connection.query<ResultSetHeader>(
+        `UPDATE customers
+         SET password_hash = ?,
+             auth_provider = ?,
+             email_verified = 1
+         WHERE id = ?`,
+        [nextPasswordHash, nextProvider, existing.id]
+      );
+
+      // Revoke all existing sessions for this customer in MySQL
+      await connection.query<ResultSetHeader>(
+        'DELETE FROM customer_sessions WHERE customer_id = ?',
+        [existing.id]
+      );
+
+      return mapRowToCustomerRecord({
+        ...existing,
+        password_hash: nextPasswordHash,
+        auth_provider: nextProvider,
+        email_verified: 1,
+      });
+    },
+  });
+
+  // Synchronize in-memory customer caches & purge stale active sessions
+  syncCustomerCache(updatedRecord);
+  for (const [token, sess] of activeSessions.entries()) {
+    if (sess.customer.id === updatedRecord.id) {
+      activeSessions.delete(token);
+    }
+  }
+
+  return toSafeCustomer(updatedRecord);
 }

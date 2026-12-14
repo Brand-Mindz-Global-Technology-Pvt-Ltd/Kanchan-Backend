@@ -1,5 +1,6 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import * as enquiryService from '../services/enquiry.service.ts';
+import { sendEnquiryNotification } from '../services/email.service.ts';
 import { authenticateAdminRequest } from './admin.controller.ts';
 import type {
   CreateEnquiryInput,
@@ -164,6 +165,22 @@ export const submitEnquiry = async (
       message,
       city,
       state,
+    });
+
+    // Persistence is authoritative. Notification delivery is best effort and
+    // must never change the successful enquiry response.
+    void sendEnquiryNotification({
+      id: enquiry.id,
+      customerName: enquiry.customerName,
+      email: enquiry.email,
+      phone: enquiry.phone,
+      city: enquiry.city,
+      state: enquiry.state,
+      subject: enquiry.subject,
+      message: enquiry.message,
+      submittedAt: enquiry.createdAt,
+    }).catch(() => {
+      console.error('[EnquiryEmail] Notification delivery failed. Enquiry remains saved.');
     });
 
     sendJson(res, 201, {

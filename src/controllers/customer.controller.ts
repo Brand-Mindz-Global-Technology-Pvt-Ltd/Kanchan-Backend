@@ -1,15 +1,48 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import * as customerService from '../services/customer.service.ts';
 import type {
-  RegisterCustomerInput,
+  RequestRegistrationOtpInput,
+  VerifyRegistrationOtpInput,
   LoginCustomerInput,
   GoogleAuthInput,
+  RequestPasswordResetOtpInput,
+  VerifyPasswordResetOtpInput,
+  ResetPasswordWithTokenInput,
   UpdateCustomerProfileInput,
   SafeCustomer,
 } from '../types/customer.types.ts';
 import { sendJson, parseJsonBody } from '../middleware/http.middleware.ts';
+import { consumeAuthRateLimit, type AuthRateLimitAction } from '../services/rate-limit.service.ts';
 
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+function getRequestIp(req: IncomingMessage): string {
+  const forwarded = req.headers['x-forwarded-for'];
+  if (typeof forwarded === 'string' && forwarded.trim()) {
+    return forwarded.split(',')[0]?.trim() || 'unknown';
+  }
+  const realIp = req.headers['x-real-ip'];
+  if (typeof realIp === 'string' && realIp.trim()) {
+    return realIp.trim();
+  }
+  return req.socket?.remoteAddress || 'unknown';
+}
+
+async function enforceAuthRateLimit(
+  req: IncomingMessage,
+  res: ServerResponse,
+  action: AuthRateLimitAction,
+  email: string
+): Promise<boolean> {
+  const result = await consumeAuthRateLimit({ action, email, ip: getRequestIp(req) });
+  if (result.allowed) return true;
+  res.setHeader('Retry-After', String(result.retryAfterSeconds));
+  sendJson(res, 429, {
+    success: false,
+    code: 'AUTH_RATE_LIMITED',
+    error: 'Too many verification requests. Please try again later.',
+  });
+  return false;
+}
 
 function extractBearerToken(req: IncomingMessage): string | null {
   const authHeader = req.headers.authorization;
@@ -29,20 +62,154 @@ async function authenticateRequest(req: IncomingMessage): Promise<SafeCustomer |
 }
 
 export const register = async (
+  _req: IncomingMessage,
+  res: ServerResponse
+): Promise<void> => {
+  // Enforce registration Email OTP verification — direct unverified registration is disabled
+  sendJson(res, 403, {
+    success: false,
+    code: 'EMAIL_OTP_REQUIRED',
+    error:
+      'EMAIL_OTP_REQUIRED: Email OTP verification is required before creating an account. Please request and verify an OTP first.',
+  });
+};
+
+function handleOtpOrEmailError(res: ServerResponse, error: unknown, fallbackMessage: string): void {
+  const err = error as { message?: string; code?: string };
+  const message = err?.message || fallbackMessage;
+
+  if (message.startsWith('MIGRATION_REQUIRED')) {
+    sendJson(res, 501, {
+      success: false,
+      code: 'MIGRATION_REQUIRED',
+      error: message.replace(/^MIGRATION_REQUIRED:\s*/, ''),
+    });
+    return;
+  }
+
+  if (
+    message.startsWith('EMAIL_CONFIG_MISSING') ||
+    message.startsWith('EMAIL_CONFIG_INVALID') ||
+    message.startsWith('OTP_CONFIG_MISSING') ||
+    message.startsWith('OTP_CONFIG_INVALID')
+  ) {
+    sendJson(res, 503, {
+      success: false,
+      code: 'EMAIL_SERVICE_UNAVAILABLE',
+      error: 'Verification email service is currently unavailable. Please contact support.',
+    });
+    return;
+  }
+
+  if (
+    message.startsWith('EMAIL_DELIVERY_FAILED') ||
+    message.startsWith('EMAIL_AUTH_UNSUPPORTED')
+  ) {
+    sendJson(res, 502, {
+      success: false,
+      code: 'EMAIL_DELIVERY_FAILED',
+      error: message.replace(/^[A-Z_]+:\s*/, ''),
+    });
+    return;
+  }
+
+  if (message.startsWith('OTP_COOLDOWN_ACTIVE:')) {
+    const parts = message.split(':');
+    const retryAfterSeconds = Math.max(1, Number(parts[1]) || 60);
+    const cleanMsg = parts.slice(2).join(':').trim() || `Please wait ${retryAfterSeconds} seconds before requesting another code.`;
+    res.setHeader('Retry-After', String(retryAfterSeconds));
+    sendJson(res, 429, {
+      success: false,
+      code: 'OTP_COOLDOWN_ACTIVE',
+      retryAfterSeconds,
+      error: cleanMsg,
+    });
+    return;
+  }
+
+  if (message.startsWith('OTP_MAX_ATTEMPTS_EXCEEDED')) {
+    sendJson(res, 429, {
+      success: false,
+      code: 'OTP_MAX_ATTEMPTS_EXCEEDED',
+      error: message.replace(/^OTP_MAX_ATTEMPTS_EXCEEDED:\s*/, ''),
+    });
+    return;
+  }
+
+  if (message.startsWith('OTP_REQUEST_BUSY')) {
+    sendJson(res, 429, {
+      success: false,
+      code: 'OTP_REQUEST_BUSY',
+      error: message.replace(/^OTP_REQUEST_BUSY:\s*/, ''),
+    });
+    return;
+  }
+
+  if (message.startsWith('OTP_INVALID:')) {
+    const parts = message.split(':');
+    const remainingAttempts = Number(parts[1]);
+    const cleanMsg = parts.slice(2).join(':').trim() || 'Incorrect verification code.';
+    sendJson(res, 400, {
+      success: false,
+      code: 'OTP_INVALID',
+      ...(Number.isFinite(remainingAttempts) ? { remainingAttempts } : {}),
+      error: cleanMsg,
+    });
+    return;
+  }
+
+  if (
+    message.startsWith('OTP_EXPIRED') ||
+    message.startsWith('OTP_NOT_FOUND') ||
+    message.startsWith('RESET_TOKEN_INVALID') ||
+    message.startsWith('RESET_TOKEN_EXPIRED') ||
+    message.startsWith('REGISTRATION_PAYLOAD_MISSING')
+  ) {
+    const code = message.split(':')[0] || 'OTP_ERROR';
+    sendJson(res, 400, {
+      success: false,
+      code,
+      error: message.replace(/^[A-Z_]+:\s*/, ''),
+    });
+    return;
+  }
+
+  if (message.startsWith('EMAIL_ALREADY_EXISTS') || err?.code === 'ER_DUP_ENTRY') {
+    sendJson(res, 409, {
+      success: false,
+      code: 'EMAIL_ALREADY_EXISTS',
+      error: 'An account with this email address already exists',
+    });
+    return;
+  }
+
+  if (message.startsWith('Validation failed')) {
+    sendJson(res, 400, {
+      success: false,
+      code: 'VALIDATION_ERROR',
+      error: message,
+    });
+    return;
+  }
+
+  console.error(fallbackMessage, error);
+  sendJson(res, 500, {
+    success: false,
+    error: fallbackMessage,
+  });
+}
+
+export const requestRegistrationOtp = async (
   req: IncomingMessage,
   res: ServerResponse
 ): Promise<void> => {
   try {
-    const body = await parseJsonBody<RegisterCustomerInput>(req);
+    const body = await parseJsonBody<RequestRegistrationOtpInput>(req);
     if (!body || typeof body !== 'object') {
-      sendJson(res, 400, {
-        success: false,
-        error: 'Invalid or empty JSON request body',
-      });
+      sendJson(res, 400, { success: false, error: 'Invalid or empty JSON request body' });
       return;
     }
 
-    // Validate full name
     if (!body.fullName || typeof body.fullName !== 'string' || !body.fullName.trim()) {
       sendJson(res, 400, {
         success: false,
@@ -51,17 +218,12 @@ export const register = async (
       return;
     }
 
-    // Validate email presence
     if (!body.email || typeof body.email !== 'string' || !body.email.trim()) {
-      sendJson(res, 400, {
-        success: false,
-        error: "Validation failed: 'email' is required",
-      });
+      sendJson(res, 400, { success: false, error: "Validation failed: 'email' is required" });
       return;
     }
 
-    // Validate email format
-    const trimmedEmail = body.email.trim();
+    const trimmedEmail = body.email.trim().toLowerCase();
     if (!EMAIL_REGEX.test(trimmedEmail)) {
       sendJson(res, 400, {
         success: false,
@@ -70,12 +232,8 @@ export const register = async (
       return;
     }
 
-    // Validate password
     if (!body.password || typeof body.password !== 'string') {
-      sendJson(res, 400, {
-        success: false,
-        error: "Validation failed: 'password' is required",
-      });
+      sendJson(res, 400, { success: false, error: "Validation failed: 'password' is required" });
       return;
     }
 
@@ -87,8 +245,7 @@ export const register = async (
       return;
     }
 
-    // Check optional confirm password match
-    if (body.confirmPassword !== undefined && body.confirmPassword !== body.password) {
+    if (body.confirmPassword !== body.password) {
       sendJson(res, 400, {
         success: false,
         error: "Validation failed: 'password' and 'confirmPassword' do not match",
@@ -96,33 +253,216 @@ export const register = async (
       return;
     }
 
-    const safeCustomer = await customerService.registerCustomer({
+    if (!(await enforceAuthRateLimit(req, res, 'otp_request', trimmedEmail))) return;
+
+    const data = await customerService.requestRegistrationOtp({
       fullName: body.fullName,
       email: trimmedEmail,
       password: body.password,
+      confirmPassword: body.confirmPassword,
       mobileNumber: body.mobileNumber,
       gender: body.gender,
       address: body.address,
     });
 
-    sendJson(res, 201, {
+    sendJson(res, 200, {
       success: true,
-      message: 'Customer registered successfully',
-      data: safeCustomer,
+      message: 'A 6-digit verification code has been sent to your email address.',
+      data,
     });
-  } catch (error: unknown) {
-    const err = error as { message?: string; code?: string };
-    const message = err?.message || 'Unknown error';
-    if (message.startsWith('EMAIL_ALREADY_EXISTS') || err?.code === 'ER_DUP_ENTRY') {
+  } catch (error) {
+    handleOtpOrEmailError(res, error, 'Failed to send registration verification code');
+  }
+};
+
+export const verifyRegistrationOtp = async (
+  req: IncomingMessage,
+  res: ServerResponse
+): Promise<void> => {
+  try {
+    const body = await parseJsonBody<VerifyRegistrationOtpInput>(req);
+    if (!body || typeof body !== 'object') {
+      sendJson(res, 400, { success: false, error: 'Invalid or empty JSON request body' });
+      return;
+    }
+
+    if (!body.email || typeof body.email !== 'string' || !EMAIL_REGEX.test(body.email.trim())) {
       sendJson(res, 400, {
         success: false,
-        error: message.startsWith('EMAIL_ALREADY_EXISTS')
-          ? message
-          : 'EMAIL_ALREADY_EXISTS: An account with this email already exists',
+        error: "Validation failed: 'email' must be a valid email address format",
       });
       return;
     }
-    sendJson(res, 400, { success: false, error: message });
+
+    if (!body.otp || typeof body.otp !== 'string' || !/^\d{6}$/.test(body.otp.trim())) {
+      sendJson(res, 400, {
+        success: false,
+        error: "Validation failed: 'otp' must be a 6-digit verification code",
+      });
+      return;
+    }
+
+    if (!(await enforceAuthRateLimit(req, res, 'otp_verify', body.email.trim().toLowerCase()))) return;
+
+    const authData = await customerService.verifyRegistrationOtpAndCreateCustomer({
+      email: body.email.trim().toLowerCase(),
+      otp: body.otp.trim(),
+    });
+
+    sendJson(res, 201, {
+      success: true,
+      message: 'Email verified and customer registered successfully',
+      data: authData,
+    });
+  } catch (error) {
+    handleOtpOrEmailError(res, error, 'Failed to verify registration code');
+  }
+};
+
+export const requestPasswordResetOtp = async (
+  req: IncomingMessage,
+  res: ServerResponse
+): Promise<void> => {
+  try {
+    const body = await parseJsonBody<RequestPasswordResetOtpInput>(req);
+    if (!body || typeof body !== 'object') {
+      sendJson(res, 400, { success: false, error: 'Invalid or empty JSON request body' });
+      return;
+    }
+
+    if (!body.email || typeof body.email !== 'string' || !EMAIL_REGEX.test(body.email.trim())) {
+      sendJson(res, 400, {
+        success: false,
+        error: "Validation failed: 'email' must be a valid email address format",
+      });
+      return;
+    }
+
+    const normalizedEmail = body.email.trim().toLowerCase();
+    if (!(await enforceAuthRateLimit(req, res, 'otp_request', normalizedEmail))) return;
+
+    const data = await customerService.requestPasswordResetOtp(normalizedEmail);
+
+    sendJson(res, 200, {
+      success: true,
+      message:
+        'If an account is registered with that email address, a 6-digit verification code has been sent.',
+      data,
+    });
+  } catch (error) {
+    handleOtpOrEmailError(res, error, 'Failed to process forgot-password request');
+  }
+};
+
+export const verifyPasswordResetOtp = async (
+  req: IncomingMessage,
+  res: ServerResponse
+): Promise<void> => {
+  try {
+    const body = await parseJsonBody<VerifyPasswordResetOtpInput>(req);
+    if (!body || typeof body !== 'object') {
+      sendJson(res, 400, { success: false, error: 'Invalid or empty JSON request body' });
+      return;
+    }
+
+    if (!body.email || typeof body.email !== 'string' || !EMAIL_REGEX.test(body.email.trim())) {
+      sendJson(res, 400, {
+        success: false,
+        error: "Validation failed: 'email' must be a valid email address format",
+      });
+      return;
+    }
+
+    if (!body.otp || typeof body.otp !== 'string' || !/^\d{6}$/.test(body.otp.trim())) {
+      sendJson(res, 400, {
+        success: false,
+        error: "Validation failed: 'otp' must be a 6-digit verification code",
+      });
+      return;
+    }
+
+    if (!(await enforceAuthRateLimit(req, res, 'otp_verify', body.email.trim().toLowerCase()))) return;
+
+    const data = await customerService.verifyPasswordResetOtp({
+      email: body.email.trim().toLowerCase(),
+      otp: body.otp.trim(),
+    });
+
+    sendJson(res, 200, {
+      success: true,
+      message: 'Verification code confirmed. You may now set your new password.',
+      data,
+    });
+  } catch (error) {
+    handleOtpOrEmailError(res, error, 'Failed to verify password reset code');
+  }
+};
+
+export const resetPasswordWithOtp = async (
+  req: IncomingMessage,
+  res: ServerResponse
+): Promise<void> => {
+  try {
+    const body = await parseJsonBody<ResetPasswordWithTokenInput>(req);
+    if (!body || typeof body !== 'object') {
+      sendJson(res, 400, { success: false, error: 'Invalid or empty JSON request body' });
+      return;
+    }
+
+    if (!body.email || typeof body.email !== 'string' || !EMAIL_REGEX.test(body.email.trim())) {
+      sendJson(res, 400, {
+        success: false,
+        error: "Validation failed: 'email' must be a valid email address format",
+      });
+      return;
+    }
+
+    if (!body.resetToken || typeof body.resetToken !== 'string' || !body.resetToken.trim()) {
+      sendJson(res, 400, {
+        success: false,
+        error: "Validation failed: 'resetToken' is required",
+      });
+      return;
+    }
+
+    if (!body.newPassword || typeof body.newPassword !== 'string') {
+      sendJson(res, 400, {
+        success: false,
+        error: "Validation failed: 'newPassword' is required",
+      });
+      return;
+    }
+
+    if (body.newPassword.length < 6) {
+      sendJson(res, 400, {
+        success: false,
+        error: "Validation failed: 'newPassword' must be at least 6 characters long",
+      });
+      return;
+    }
+
+    if (body.confirmNewPassword !== body.newPassword) {
+      sendJson(res, 400, {
+        success: false,
+        error: "Validation failed: 'newPassword' and 'confirmNewPassword' do not match",
+      });
+      return;
+    }
+
+    if (!(await enforceAuthRateLimit(req, res, 'password_reset', body.email.trim().toLowerCase()))) return;
+
+    await customerService.resetPasswordWithVerifiedToken({
+      email: body.email.trim().toLowerCase(),
+      resetToken: body.resetToken.trim(),
+      newPassword: body.newPassword,
+    });
+
+    sendJson(res, 200, {
+      success: true,
+      message: 'Password reset successful. Please sign in with your new password.',
+    });
+  } catch (error) {
+    handleOtpOrEmailError(res, error, 'Failed to reset password');
   }
 };
 
@@ -190,6 +530,8 @@ export const googleAuth = async (
   req: IncomingMessage,
   res: ServerResponse
 ): Promise<void> => {
+  const authenticationStartedAt = Date.now();
+  console.info('[GoogleAuth] request received');
   try {
     const body = await parseJsonBody<GoogleAuthInput>(req);
     if (!body || typeof body !== 'object') {
@@ -267,6 +609,10 @@ export const googleAuth = async (
     }
 
     sendJson(res, 400, { success: false, error: message });
+  } finally {
+    console.info(
+      `[GoogleAuth] total authentication duration ${Date.now() - authenticationStartedAt}ms`
+    );
   }
 };
 

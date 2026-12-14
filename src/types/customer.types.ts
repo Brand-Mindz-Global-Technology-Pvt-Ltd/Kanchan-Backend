@@ -78,3 +78,34 @@ export interface AuthResponseData {
   token: string;
   customer: SafeCustomer;
 }
+
+export type RequestRegistrationOtpInput = {
+  fullName: string;
+  email: string;
+  password: string;
+  confirmPassword?: string | undefined;
+  mobileNumber?: string | undefined;
+  gender?: string | undefined;
+  address?: string | undefined;
+};
+
+export type VerifyRegistrationOtpInput = {
+  email: string;
+  otp: string;
+};
+
+export type RequestPasswordResetOtpInput = {
+  email: string;
+};
+
+export type VerifyPasswordResetOtpInput = {
+  email: string;
+  otp: string;
+};
+
+export type ResetPasswordWithTokenInput = {
+  email: string;
+  resetToken: string;
+  newPassword: string;
+  confirmNewPassword?: string | undefined;
+};
