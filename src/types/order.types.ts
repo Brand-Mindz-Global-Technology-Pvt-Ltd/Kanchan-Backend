@@ -64,8 +64,8 @@ export interface Order {
   itemCount: number;
   subtotal: number; // Sum of purchased item prices (backend calculated)
   totalSavings: number; // Sum of all product offer savings (backend calculated)
-  deliveryFee: number; // 0 if subtotal >= 799, otherwise 99
-  freeShippingThreshold: number; // 799
+  deliveryFee: number; // Free shipping for all orders
+  freeShippingThreshold: number; // 0: no minimum order value
   totalAmount: number; // subtotal + deliveryFee
   paymentMethod: PaymentMethod;
   paymentStatus: PaymentStatus;

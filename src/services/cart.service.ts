@@ -25,8 +25,8 @@ interface CartItemRow extends RowDataPacket {
   product_stock: number;
 }
 
-const FREE_SHIPPING_THRESHOLD = 799;
-const STANDARD_DELIVERY_FEE = 99;
+const FREE_SHIPPING_THRESHOLD = 0;
+const STANDARD_DELIVERY_FEE = 0;
 
 // In-memory cache synced with MySQL to support synchronous downstream modules (e.g. order placement)
 const carts: Map<string, CustomerCartRecord> = new Map();
@@ -89,8 +89,8 @@ export const calculateCartSummary = (
   const itemCount = items.reduce((sum, item) => sum + item.quantity, 0);
   const subtotal = items.reduce((sum, item) => sum + item.itemSubtotal, 0);
   const totalSavings = items.reduce((sum, item) => sum + item.itemSavings, 0);
-  const isFreeShipping = subtotal >= FREE_SHIPPING_THRESHOLD;
-  const deliveryFee = subtotal === 0 || isFreeShipping ? 0 : STANDARD_DELIVERY_FEE;
+  const isFreeShipping = true;
+  const deliveryFee = 0;
   const totalPayable = subtotal + deliveryFee;
 
   return {

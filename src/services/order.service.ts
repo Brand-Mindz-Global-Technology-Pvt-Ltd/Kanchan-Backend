@@ -60,8 +60,8 @@ interface OrderItemRow extends RowDataPacket {
   created_at: Date | string;
 }
 
-export const FREE_SHIPPING_THRESHOLD = 799;
-export const STANDARD_DELIVERY_FEE = 99;
+export const FREE_SHIPPING_THRESHOLD = 0;
+export const STANDARD_DELIVERY_FEE = 0;
 
 export function calculateOrderPricing(subtotal: number): {
   subtotal: number;
@@ -72,8 +72,8 @@ export function calculateOrderPricing(subtotal: number): {
   totalPayable: number;
 } {
   const safeSubtotal = Math.max(0, Number(subtotal) || 0);
-  const isFreeShipping = safeSubtotal >= FREE_SHIPPING_THRESHOLD;
-  const deliveryFee = safeSubtotal === 0 || isFreeShipping ? 0 : STANDARD_DELIVERY_FEE;
+  const isFreeShipping = true;
+  const deliveryFee = 0;
   const discount = 0;
   const totalPayable = Math.max(0, safeSubtotal - discount + deliveryFee);
 

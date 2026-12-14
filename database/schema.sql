@@ -221,7 +221,7 @@ CREATE TABLE IF NOT EXISTS orders (
   subtotal DECIMAL(10, 2) NOT NULL,
   total_savings DECIMAL(10, 2) NOT NULL DEFAULT 0.00,
   delivery_fee DECIMAL(10, 2) NOT NULL DEFAULT 0.00,
-  free_shipping_threshold DECIMAL(10, 2) NOT NULL DEFAULT 799.00,
+  free_shipping_threshold DECIMAL(10, 2) NOT NULL DEFAULT 0.00,
   total_amount DECIMAL(10, 2) NOT NULL,
   payment_method ENUM('online', 'cod') NOT NULL DEFAULT 'cod',
   payment_status ENUM('pending', 'paid', 'failed', 'refunded') NOT NULL DEFAULT 'pending',
