@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import type { RowDataPacket, ResultSetHeader } from 'mysql2/promise';
 import { pool } from '../config/db.ts';
 import type { Product, CreateProductInput, UpdateProductInput } from '../types/product.types.ts';
+import { attachVariants, syncVariants } from './variant.service.ts';
 
 interface RatingRow extends RowDataPacket {
   product_id: string;
@@ -25,6 +26,7 @@ interface ProductRow extends RowDataPacket {
   category_id: string | null;
   light: string;
   stock: number;
+  variant_type: Product['variantType'];
   description: string;
   created_at?: Date;
   updated_at?: Date;
@@ -96,6 +98,8 @@ function mapRowToProduct(row: ProductRow): Product {
     category: row.category,
     light: row.light,
     stock: Number(row.stock) || 0,
+    variantType: row.variant_type || 'None',
+    variants: [],
     description: row.description,
   };
 }
@@ -191,7 +195,7 @@ export async function getAllProducts(category?: string): Promise<Product[]> {
   query += ' ORDER BY created_at ASC, id ASC';
 
   const [rows] = await pool.query<ProductRow[]>(query, params);
-  const list = rows.map(mapRowToProduct);
+  const list = await attachVariants(rows.map(mapRowToProduct));
 
   if (!isFilteredByCategory) {
     productCache.clear();
@@ -216,7 +220,8 @@ export async function getProductById(id: string): Promise<Product | undefined> {
     productCache.delete(id);
     return undefined;
   }
-  const p = mapRowToProduct(row);
+  const p = (await attachVariants([mapRowToProduct(row)]))[0];
+  if (!p) return undefined;
   const ratings = await approvedRatings([p.id]);
   const aggregate = ratings.get(p.id);
   p.rating = aggregate?.rating || 0;
@@ -229,52 +234,29 @@ export async function createProduct(input: CreateProductInput): Promise<Product>
   const id = `product-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
   const normalizedPrices = normalizeCreateProductPrices(input);
   const { price: formattedPrice, originalPrice, priceNumeric } = normalizedPrices;
-
   const validatedCat = await validateAndGetCategory(input.category);
   const newProduct: Product = {
-    id,
-    name: input.name.trim(),
-    subtitle: input.subtitle?.trim() || 'Indoor plant',
-    badge: input.badge,
-    badgeBg: input.badgeBg || '#06452E',
-    originalPrice,
-    price: formattedPrice,
-    priceNumeric,
-    rating: 0,
-    image: input.image || "",
-    images: input.images,
-    category: validatedCat.name,
-    light: input.light || 'indirect',
-    stock: input.stock ?? 10,
-    description: input.description?.trim() || '',
+    id, name: input.name.trim(), subtitle: input.subtitle?.trim() || 'Indoor plant', badge: input.badge,
+    badgeBg: input.badgeBg || '#06452E', originalPrice, price: formattedPrice, priceNumeric, rating: 0,
+    image: input.image || '', images: input.images, category: validatedCat.name, light: input.light || 'indirect',
+    stock: input.stock ?? 10, variantType: input.variantType || 'None', variants: [], description: input.description?.trim() || '',
   };
-
-  await pool.query<ResultSetHeader>(
-    `INSERT INTO products (
-      id, name, subtitle, badge, badge_bg,
-      original_price, price, price_numeric, rating,
-      image, images, category, category_id, light, stock, description
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    [
-      newProduct.id,
-      newProduct.name,
-      newProduct.subtitle,
-      newProduct.badge ?? null,
-      newProduct.badgeBg ?? '#06452E',
-      newProduct.originalPrice,
-      newProduct.price,
-      newProduct.priceNumeric,
-      newProduct.rating,
-      newProduct.image,
-      newProduct.images ? JSON.stringify(newProduct.images) : null,
-      newProduct.category,
-      validatedCat.id,
-      newProduct.light,
-      newProduct.stock,
-      newProduct.description,
-    ]
-  );
-
+  const connection = await pool.getConnection();
+  try {
+    await connection.beginTransaction();
+    await connection.query<ResultSetHeader>(
+      `INSERT INTO products (id, name, subtitle, badge, badge_bg, original_price, price, price_numeric, rating, image, images, category, category_id, light, stock, variant_type, description)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [newProduct.id, newProduct.name, newProduct.subtitle, newProduct.badge ?? null, newProduct.badgeBg ?? '#06452E', newProduct.originalPrice, newProduct.price, newProduct.priceNumeric, newProduct.rating, newProduct.image, newProduct.images ? JSON.stringify(newProduct.images) : null, newProduct.category, validatedCat.id, newProduct.light, newProduct.stock, newProduct.variantType, newProduct.description],
+    );
+    newProduct.variants = await syncVariants(connection, id, newProduct.variantType, input.variants);
+    await connection.commit();
+  } catch (error) {
+    await connection.rollback();
+    throw error;
+  } finally {
+    connection.release();
+  }
   productCache.set(id, newProduct);
   return newProduct;
 }
@@ -282,72 +264,40 @@ export async function createProduct(input: CreateProductInput): Promise<Product>
 export async function updateProduct(id: string, input: UpdateProductInput): Promise<Product | null> {
   const [rows] = await pool.query<ProductRow[]>('SELECT * FROM products WHERE id = ? LIMIT 1', [id]);
   const existingRow = rows[0];
-  if (!existingRow) {
-    productCache.delete(id);
-    return null;
-  }
-
+  if (!existingRow) { productCache.delete(id); return null; }
   const existing = mapRowToProduct(existingRow);
-
   let categoryId = existingRow.category_id;
   let categoryName = existing.category;
-  if (input.category !== undefined) {
-    const validatedCat = await validateAndGetCategory(input.category);
-    categoryId = validatedCat.id;
-    categoryName = validatedCat.name;
-  }
-
+  if (input.category !== undefined) { const validatedCat = await validateAndGetCategory(input.category); categoryId = validatedCat.id; categoryName = validatedCat.name; }
   const normalizedPrices = normalizeUpdatedProductPrices(input, existing);
-  const { price: updatedPrice, originalPrice: updatedOriginalPrice, priceNumeric: updatedPriceNumeric } = normalizedPrices;
   const updated: Product = {
-    id: existing.id,
-    name: input.name !== undefined ? input.name.trim() : existing.name,
+    id: existing.id, name: input.name !== undefined ? input.name.trim() : existing.name,
     subtitle: input.subtitle !== undefined ? input.subtitle.trim() : existing.subtitle,
-    badge: input.badge !== undefined ? input.badge : existing.badge,
-    badgeBg: input.badgeBg !== undefined ? input.badgeBg : existing.badgeBg,
-    originalPrice: updatedOriginalPrice,
-    price: updatedPrice,
-    priceNumeric: updatedPriceNumeric,
-    rating: 0,
-    image: input.image !== undefined ? input.image : existing.image,
-    images: input.images !== undefined ? input.images : existing.images,
-    category: categoryName,
-    light: input.light !== undefined ? input.light : existing.light,
-    stock: input.stock !== undefined ? input.stock : existing.stock,
+    badge: input.badge !== undefined ? input.badge : existing.badge, badgeBg: input.badgeBg !== undefined ? input.badgeBg : existing.badgeBg,
+    originalPrice: normalizedPrices.originalPrice, price: normalizedPrices.price, priceNumeric: normalizedPrices.priceNumeric, rating: 0,
+    image: input.image !== undefined ? input.image : existing.image, images: input.images !== undefined ? input.images : existing.images,
+    category: categoryName, light: input.light !== undefined ? input.light : existing.light, stock: input.stock !== undefined ? input.stock : existing.stock,
+    variantType: input.variantType !== undefined ? input.variantType : existing.variantType, variants: existing.variants,
     description: input.description !== undefined ? input.description.trim() : existing.description,
   };
-
-  await pool.query<ResultSetHeader>(
-    `UPDATE products SET
-      name = ?, subtitle = ?, badge = ?, badge_bg = ?,
-      original_price = ?, price = ?, price_numeric = ?, rating = ?,
-      image = ?, images = ?, category = ?, category_id = ?,
-      light = ?, stock = ?, description = ?
-    WHERE id = ?`,
-    [
-      updated.name,
-      updated.subtitle,
-      updated.badge ?? null,
-      updated.badgeBg ?? '#06452E',
-      updated.originalPrice,
-      updated.price,
-      updated.priceNumeric,
-      updated.rating,
-      updated.image,
-      updated.images ? JSON.stringify(updated.images) : null,
-      updated.category,
-      categoryId,
-      updated.light,
-      updated.stock,
-      updated.description,
-      id,
-    ]
-  );
-
+  const connection = await pool.getConnection();
+  try {
+    await connection.beginTransaction();
+    await connection.query<ResultSetHeader>(
+      `UPDATE products SET name = ?, subtitle = ?, badge = ?, badge_bg = ?, original_price = ?, price = ?, price_numeric = ?, rating = ?, image = ?, images = ?, category = ?, category_id = ?, light = ?, stock = ?, variant_type = ?, description = ? WHERE id = ?`,
+      [updated.name, updated.subtitle, updated.badge ?? null, updated.badgeBg ?? '#06452E', updated.originalPrice, updated.price, updated.priceNumeric, updated.rating, updated.image, updated.images ? JSON.stringify(updated.images) : null, updated.category, categoryId, updated.light, updated.stock, updated.variantType, updated.description, id],
+    );
+    if (input.variantType !== undefined || input.variants !== undefined) updated.variants = await syncVariants(connection, id, updated.variantType, input.variants);
+    await connection.commit();
+  } catch (error) {
+    await connection.rollback();
+    throw error;
+  } finally {
+    connection.release();
+  }
   productCache.set(id, updated);
   return updated;
 }
-
 export async function deleteProduct(id: string): Promise<boolean> {
   const [result] = await pool.query<ResultSetHeader>('DELETE FROM products WHERE id = ?', [id]);
   const deleted = (result.affectedRows ?? 0) > 0;

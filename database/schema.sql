@@ -76,6 +76,7 @@ CREATE TABLE IF NOT EXISTS products (
   category_id VARCHAR(64) NULL,
   light VARCHAR(50) NOT NULL DEFAULT 'indirect',
   stock INT NOT NULL DEFAULT 0,
+  variant_type ENUM('None', 'Size', 'Weight', 'Volume') NOT NULL DEFAULT 'None',
   description TEXT NOT NULL,
   created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
   updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
@@ -90,6 +91,30 @@ CREATE TABLE IF NOT EXISTS products (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- -----------------------------------------------------------------------------
+
+CREATE TABLE IF NOT EXISTS product_variants (
+  id VARCHAR(64) NOT NULL,
+  product_id VARCHAR(64) NOT NULL,
+  label VARCHAR(100) NOT NULL,
+  price DECIMAL(10,2) NOT NULL,
+  original_price DECIMAL(10,2) NULL,
+  stock INT NOT NULL DEFAULT 0,
+  sort_order INT NOT NULL DEFAULT 0,
+  is_active TINYINT(1) NOT NULL DEFAULT 1,
+  deactivated_at TIMESTAMP NULL DEFAULT NULL,
+  created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  PRIMARY KEY (id),
+  UNIQUE KEY uq_product_variants_label (product_id, label),
+  KEY idx_product_variants_product (product_id),
+  KEY idx_product_variants_stock (product_id, stock),
+  KEY idx_product_variants_active_stock (product_id, is_active, stock),
+  CONSTRAINT fk_product_variants_product FOREIGN KEY (product_id) REFERENCES products (id) ON DELETE CASCADE ON UPDATE CASCADE,
+  CONSTRAINT chk_product_variants_price CHECK (price > 0),
+  CONSTRAINT chk_product_variants_original_price CHECK (original_price IS NULL OR original_price >= price),
+  CONSTRAINT chk_product_variants_stock CHECK (stock >= 0)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
 -- 5. CUSTOMERS TABLE
 -- Maps to: SafeCustomer / CustomerRecord (Kanchan-Backend/src/types/customer.types.ts)
 -- -----------------------------------------------------------------------------
@@ -163,6 +188,7 @@ CREATE TABLE IF NOT EXISTS cart_items (
   id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
   customer_id VARCHAR(64) NOT NULL,
   product_id VARCHAR(64) NOT NULL,
+  variant_id VARCHAR(64) NULL,
   variant VARCHAR(100) NOT NULL DEFAULT '',
   pot_type VARCHAR(100) NOT NULL DEFAULT '',
   price DECIMAL(10, 2) NOT NULL,
@@ -170,16 +196,21 @@ CREATE TABLE IF NOT EXISTS cart_items (
   quantity INT NOT NULL DEFAULT 1,
   created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
   updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  cart_identity_key VARCHAR(128) AS (IF(variant_id IS NOT NULL, CONCAT('variant:', variant_id), CONCAT('label:', variant))) STORED,
   PRIMARY KEY (id),
-  UNIQUE KEY uq_cart_customer_product_variant_pot (customer_id, product_id, variant, pot_type),
+  UNIQUE KEY uq_cart_customer_identity_pot (customer_id, product_id, cart_identity_key, pot_type),
   KEY idx_cart_customer_id (customer_id),
   KEY idx_cart_product_id (product_id),
+  KEY idx_cart_variant_id (variant_id),
   CONSTRAINT fk_cart_customer
     FOREIGN KEY (customer_id) REFERENCES customers (id)
     ON DELETE CASCADE ON UPDATE CASCADE,
   CONSTRAINT fk_cart_product
     FOREIGN KEY (product_id) REFERENCES products (id)
-    ON DELETE CASCADE ON UPDATE CASCADE
+    ON DELETE CASCADE ON UPDATE CASCADE,
+  CONSTRAINT fk_cart_variant
+    FOREIGN KEY (variant_id) REFERENCES product_variants (id)
+    ON DELETE RESTRICT ON UPDATE RESTRICT
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- -----------------------------------------------------------------------------
@@ -259,6 +290,7 @@ CREATE TABLE IF NOT EXISTS order_items (
   id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
   order_id VARCHAR(64) NOT NULL,
   product_id VARCHAR(64) NOT NULL,
+  variant_id VARCHAR(64) NULL,
   product_name VARCHAR(200) NOT NULL,
   variant VARCHAR(100) NULL,
   pot_type VARCHAR(100) NULL,
@@ -273,12 +305,16 @@ CREATE TABLE IF NOT EXISTS order_items (
   PRIMARY KEY (id),
   KEY idx_order_items_order_id (order_id),
   KEY idx_order_items_product_id (product_id),
+  KEY idx_order_variant_id (variant_id),
   CONSTRAINT fk_order_items_order
     FOREIGN KEY (order_id) REFERENCES orders (id)
     ON DELETE CASCADE ON UPDATE CASCADE,
   CONSTRAINT fk_order_items_product
     FOREIGN KEY (product_id) REFERENCES products (id)
-    ON DELETE RESTRICT ON UPDATE CASCADE
+    ON DELETE RESTRICT ON UPDATE CASCADE,
+  CONSTRAINT fk_order_items_variant
+    FOREIGN KEY (variant_id) REFERENCES product_variants (id)
+    ON DELETE RESTRICT ON UPDATE RESTRICT
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- -----------------------------------------------------------------------------

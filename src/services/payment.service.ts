@@ -329,6 +329,7 @@ export async function prepareOnlinePayment(
   let source: 'cart' | 'buy_now' = 'cart';
   let requestedItems: Array<{
     productId: string;
+    variantId?: string | undefined;
     quantity: number;
     variant?: string | undefined;
     potType?: string | undefined;
@@ -339,6 +340,7 @@ export async function prepareOnlinePayment(
     requestedItems = [
       {
         productId: input.buyNowItem.productId.trim(),
+        variantId: input.buyNowItem.variantId,
         quantity: input.buyNowItem.quantity ?? 1,
         variant: input.buyNowItem.variant?.trim() || undefined,
         potType: input.buyNowItem.potType?.trim() || undefined,
@@ -348,6 +350,7 @@ export async function prepareOnlinePayment(
     source = 'buy_now';
     requestedItems = input.items.map((item) => ({
       productId: String(item.productId || '').trim(),
+      variantId: item.variantId,
       quantity: item.quantity ?? 1,
       variant: item.variant?.trim() || undefined,
       potType: item.potType?.trim() || undefined,
@@ -355,7 +358,7 @@ export async function prepareOnlinePayment(
   } else {
     source = 'cart';
     const [cartRows] = await pool.query<RowDataPacket[]>(
-      `SELECT product_id, variant, pot_type, quantity
+      `SELECT product_id, variant_id, variant, pot_type, quantity
        FROM cart_items
        WHERE customer_id = ?
        ORDER BY created_at ASC, id ASC`,
@@ -368,6 +371,7 @@ export async function prepareOnlinePayment(
     }
     requestedItems = cartRows.map((r) => ({
       productId: String(r['product_id']),
+      variantId: r['variant_id'] ? String(r['variant_id']) : undefined,
       quantity: Number(r['quantity']) || 1,
       variant: r['variant'] ? String(r['variant']) : undefined,
       potType: r['pot_type'] ? String(r['pot_type']) : undefined,
@@ -378,7 +382,7 @@ export async function prepareOnlinePayment(
   let totalSavings = 0;
   let itemCount = 0;
   const snapshotItems: OrderItem[] = [];
-  const cumulativeQtyByProduct = new Map<string, number>();
+  const cumulativeQtyByIdentity = new Map<string, number>();
 
   for (const item of requestedItems) {
     if (!item.productId) {
@@ -391,7 +395,7 @@ export async function prepareOnlinePayment(
     }
 
     const [prodRows] = await pool.query<RowDataPacket[]>(
-      `SELECT id, name, price_numeric, original_price, stock, image
+      `SELECT id, name, price_numeric, original_price, stock, variant_type, image
        FROM products
        WHERE id = ?
        LIMIT 1`,
@@ -402,23 +406,31 @@ export async function prepareOnlinePayment(
       throw new Error(`PRODUCT_NOT_FOUND: Product '${item.productId}' no longer exists`);
     }
 
-    const stock = Number(prod['stock']) || 0;
+    let selectedVariant: RowDataPacket | undefined;
+    if (String(prod['variant_type'] || 'None') !== 'None') {
+      if (!item.variantId) throw new Error('VARIANT_REQUIRED: Please select a product variant');
+      const [variantRows] = await pool.query<RowDataPacket[]>('SELECT id, label, price, original_price, stock FROM product_variants WHERE id = ? AND product_id = ? AND is_active = 1 LIMIT 1', [item.variantId, prod['id']]);
+      selectedVariant = variantRows[0];
+      if (!selectedVariant) throw new Error('VARIANT_NOT_FOUND: Selected product variant is unavailable');
+    }
+    const stock = selectedVariant ? Number(selectedVariant['stock']) : Number(prod['stock']) || 0;
     if (stock <= 0) {
       throw new Error(
         `OUT_OF_STOCK: Product '${prod['name']}' is currently out of stock (available stock: 0)`
       );
     }
     const prodId = String(prod['id']);
-    const nextCumulativeQty = (cumulativeQtyByProduct.get(prodId) || 0) + item.quantity;
+    const stockIdentity = selectedVariant ? "variant:" + String(selectedVariant['id']) : "product:" + prodId;
+    const nextCumulativeQty = (cumulativeQtyByIdentity.get(stockIdentity) || 0) + item.quantity;
     if (nextCumulativeQty > stock) {
       throw new Error(
         `INSUFFICIENT_STOCK: Requested quantity (${nextCumulativeQty}) exceeds available stock (${stock}) for '${prod['name']}'`
       );
     }
-    cumulativeQtyByProduct.set(prodId, nextCumulativeQty);
+    cumulativeQtyByIdentity.set(stockIdentity, nextCumulativeQty);
 
-    const effectivePrice = Number(prod['price_numeric']) || 0;
-    const origNumeric = parsePriceNumeric(prod['original_price']);
+    const effectivePrice = selectedVariant ? Number(selectedVariant['price']) : Number(prod['price_numeric']) || 0;
+    const origNumeric = parsePriceNumeric(selectedVariant ? selectedVariant['original_price'] : prod['original_price']);
     const hasOffer = origNumeric !== undefined && origNumeric > effectivePrice;
     const normalPrice = hasOffer ? origNumeric! : effectivePrice;
     const discountPerUnit = hasOffer ? normalPrice - effectivePrice : 0;
@@ -431,8 +443,9 @@ export async function prepareOnlinePayment(
 
     snapshotItems.push({
       productId: String(prod['id']),
+      variantId: selectedVariant ? String(selectedVariant['id']) : undefined,
       productName: String(prod['name']),
-      variant: item.variant,
+      variant: selectedVariant ? String(selectedVariant['label']) : item.variant,
       potType: item.potType,
       price: effectivePrice,
       originalPrice: hasOffer ? normalPrice : undefined,
@@ -912,15 +925,21 @@ export async function finalizeVerifiedPhonePeStatus(params: {
           postRollbackFailureNote = `Product '${item.productName}' no longer exists`;
           throw new Error(`PRODUCT_NOT_FOUND: ${postRollbackFailureNote}`);
         }
-        const currentStock = Number(prod['stock']) || 0;
+        let selectedVariant: RowDataPacket | undefined;
+        if (item.variantId) {
+          const [variantRows] = await connection.query<RowDataPacket[]>('SELECT id, stock FROM product_variants WHERE id = ? AND product_id = ? AND is_active = 1 FOR UPDATE', [item.variantId, prod['id']]);
+          selectedVariant = variantRows[0];
+          if (!selectedVariant) throw new Error('VARIANT_NOT_FOUND: Selected product variant is unavailable');
+        }
+        const currentStock = selectedVariant ? Number(selectedVariant['stock']) : Number(prod['stock']) || 0;
         if (currentStock < item.quantity) {
           postRollbackFailureNote = `INSUFFICIENT_STOCK_AFTER_PAYMENT: Needed ${item.quantity}, available ${currentStock} for '${prod['name']}'`;
           throw new Error(postRollbackFailureNote);
         }
 
         await connection.query(
-          'UPDATE products SET stock = stock - ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?',
-          [item.quantity, prod['id']]
+          selectedVariant ? 'UPDATE product_variants SET stock = stock - ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?' : 'UPDATE products SET stock = stock - ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?',
+          [item.quantity, selectedVariant ? selectedVariant['id'] : prod['id']]
         );
 
         orderProducts.push({
@@ -1002,13 +1021,14 @@ export async function finalizeVerifiedPhonePeStatus(params: {
       for (const item of snapshot.items) {
         await connection.query(
           `INSERT INTO order_items (
-            order_id, product_id, product_name, variant, pot_type, price,
+            order_id, product_id, variant_id, product_name, variant, pot_type, price,
             original_price, discount_per_unit, quantity, total_price, total_savings,
             image, created_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           [
             orderId,
             item.productId,
+            item.variantId || null,
             item.productName,
             item.variant || null,
             item.potType || null,

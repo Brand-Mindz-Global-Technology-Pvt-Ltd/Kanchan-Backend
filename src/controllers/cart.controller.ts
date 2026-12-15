@@ -220,9 +220,10 @@ export const updateItem = async (
       return;
     }
 
+    const variantId = body.variantId !== undefined ? body.variantId : (url.searchParams.get('variantId') ?? undefined);
     const variant = body.variant !== undefined ? body.variant : (url.searchParams.get('variant') ?? undefined);
     const potType = body.potType !== undefined ? body.potType : (url.searchParams.get('potType') ?? undefined);
-    const updated = await cartService.updateCartItemQuantity(customer.id, productId.trim(), body.quantity, variant, potType);
+    const updated = await cartService.updateCartItemQuantity(customer.id, productId.trim(), body.quantity, variantId, variant, potType);
     if (!updated) {
       sendJson(res, 404, {
         success: false,
@@ -286,9 +287,10 @@ export const removeItem = async (
       return;
     }
 
+    const variantId = url.searchParams.get('variantId') || undefined;
     const variant = url.searchParams.get('variant') || undefined;
     const potType = url.searchParams.get('potType') || undefined;
-    const updated = await cartService.removeCartItem(customer.id, productId.trim(), variant, potType);
+    const updated = await cartService.removeCartItem(customer.id, productId.trim(), variantId, variant, potType);
     if (!updated) {
       sendJson(res, 404, {
         success: false,

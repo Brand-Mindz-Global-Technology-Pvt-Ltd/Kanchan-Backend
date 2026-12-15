@@ -60,6 +60,26 @@ interface OrderItemRow extends RowDataPacket {
   created_at: Date | string;
 }
 
+interface CheckoutCartPricingInput {
+  product_id: string;
+  variant_id: string | null;
+  variant: string | null;
+  pot_type: string | null;
+  quantity: number;
+  product_name: string;
+  product_image: string | null;
+  variant_type: string | null;
+  product_price_numeric: string | number;
+  product_original_price: string | number | null;
+  product_stock: string | number;
+  variant_db_id: string | null;
+  variant_label?: string | null;
+  variant_price: string | number | null;
+  variant_original_price: string | number | null;
+  variant_stock: string | number | null;
+}
+interface CheckoutCartRow extends RowDataPacket, CheckoutCartPricingInput {}
+
 export const FREE_SHIPPING_THRESHOLD = 0;
 export const STANDARD_DELIVERY_FEE = 0;
 
@@ -87,6 +107,30 @@ export function calculateOrderPricing(subtotal: number): {
   };
 }
 
+export function calculateCheckoutItemPricing(row: CheckoutCartPricingInput): {
+  price: number;
+  originalPrice?: number;
+  discountPerUnit: number;
+  quantity: number;
+  totalPrice: number;
+  totalSavings: number;
+} {
+  const quantity = Number(row.quantity);
+  if (!Number.isInteger(quantity) || quantity <= 0) throw new Error('INVALID_QUANTITY: Cart quantity must be a positive integer');
+  const isVariantProduct = String(row.variant_type || 'None') !== 'None';
+  if (isVariantProduct && !row.variant_id) throw new Error('VARIANT_REQUIRED: Cart item is missing its selected variant');
+  if (!isVariantProduct && row.variant_id) throw new Error('VARIANT_PRODUCT_MISMATCH: A normal product cannot reference a variant');
+  const hasVariant = Boolean(row.variant_id);
+  if (hasVariant && (!row.variant_db_id || row.variant_db_id !== row.variant_id)) throw new Error('VARIANT_NOT_FOUND: Selected product variant is unavailable');
+  const price = hasVariant ? Number(row.variant_price) : Number(row.product_price_numeric);
+  const stock = hasVariant ? Number(row.variant_stock) : Number(row.product_stock);
+  if (!Number.isFinite(price) || price <= 0) throw new Error('INVALID_PRICE: Cart item has no valid selling price');
+  if (!Number.isFinite(stock) || stock < quantity) throw new Error('INSUFFICIENT_STOCK: Requested quantity exceeds available stock');
+  const parsedOriginalPrice = parsePriceNumeric(hasVariant ? row.variant_original_price : row.product_original_price);
+  const originalPrice = parsedOriginalPrice !== undefined && parsedOriginalPrice > price ? parsedOriginalPrice : undefined;
+  const discountPerUnit = originalPrice ? originalPrice - price : 0;
+  return { price, ...(originalPrice !== undefined ? { originalPrice } : {}), discountPerUnit, quantity, totalPrice: price * quantity, totalSavings: discountPerUnit * quantity };
+}
 // In-memory cache synced with MySQL to support synchronous downstream modules (e.g. admin controller)
 const ordersById: Map<string, Order> = new Map();
 
@@ -106,6 +150,7 @@ function mapRowToOrderItem(row: OrderItemRow): OrderItem {
   return {
     id: Number(row.id),
     productId: row.product_id,
+    variantId: row.variant_id ?? undefined,
     productName: row.product_name,
     variant: row.variant ?? undefined,
     potType: row.pot_type ?? undefined,
@@ -143,6 +188,9 @@ function mapRowToOrder(row: OrderRow, items: OrderItem[]): Order {
 
   const orderProducts: OrderProduct[] = items.map(item => ({
     productId: item.productId,
+    variantId: item.variantId,
+    variant: item.variant,
+    originalPrice: item.originalPrice,
     productName: item.productName,
     quantity: item.quantity,
     price: item.price,
@@ -198,74 +246,51 @@ function mapRowToOrder(row: OrderRow, items: OrderItem[]): Order {
 }
 
 export async function getCheckoutSummary(customerId: string): Promise<CheckoutPricingSummary> {
-  const [rows] = await pool.query<RowDataPacket[]>(
-    `SELECT
-       c.product_id,
-       c.variant,
-       c.pot_type,
-       c.quantity,
-       p.name as product_name,
-       p.price_numeric,
-       p.original_price,
-       p.image as product_image
+  const [rows] = await pool.query<CheckoutCartRow[]>(
+    `SELECT c.product_id, c.variant_id, c.variant, c.pot_type, c.quantity,
+       p.name as product_name, p.price_numeric as product_price_numeric,
+       p.original_price as product_original_price, p.stock as product_stock,
+       p.variant_type, p.image as product_image,
+       v.id as variant_db_id, v.label as variant_label, v.price as variant_price,
+       v.original_price as variant_original_price, v.stock as variant_stock
      FROM cart_items c
      JOIN products p ON c.product_id = p.id
+     LEFT JOIN product_variants v ON v.id = c.variant_id
+      AND v.product_id = c.product_id AND v.is_active = 1
      WHERE c.customer_id = ?
      ORDER BY c.created_at ASC, c.id ASC`,
     [customerId]
   );
-
   const items: OrderItem[] = [];
   let subtotal = 0;
   let totalSavings = 0;
   let itemCount = 0;
-
   for (const row of rows) {
-    const quantity = Number(row['quantity']) || 1;
-    const effectivePrice = Number(row['price_numeric']) || 0;
-    const origNumeric = parsePriceNumeric(row['original_price']);
-    const hasOffer = origNumeric !== undefined && origNumeric > effectivePrice;
-    const normalPrice = hasOffer ? origNumeric! : effectivePrice;
-    const discountPerUnit = hasOffer ? normalPrice - effectivePrice : 0;
-    const itemTotal = effectivePrice * quantity;
-    const itemSavings = discountPerUnit * quantity;
-
-    subtotal += itemTotal;
-    totalSavings += itemSavings;
-    itemCount += quantity;
-
+    const pricedItem = calculateCheckoutItemPricing(row);
+    subtotal += pricedItem.totalPrice;
+    totalSavings += pricedItem.totalSavings;
+    itemCount += pricedItem.quantity;
     items.push({
-      productId: String(row['product_id']),
-      productName: String(row['product_name']),
-      variant: row['variant'] ? String(row['variant']) : undefined,
-      potType: row['pot_type'] ? String(row['pot_type']) : undefined,
-      price: effectivePrice,
-      originalPrice: hasOffer ? normalPrice : undefined,
-      discountPerUnit,
-      quantity,
-      totalPrice: itemTotal,
-      totalSavings: itemSavings,
-      image: String(row['product_image'] || ''),
+      productId: String(row.product_id),
+      productName: String(row.product_name),
+      variantId: row.variant_id ? String(row.variant_id) : undefined,
+      variant: (row.variant_label ?? row.variant) ? String(row.variant_label ?? row.variant) : undefined,
+      potType: row.pot_type ? String(row.pot_type) : undefined,
+      price: pricedItem.price,
+      originalPrice: pricedItem.originalPrice,
+      discountPerUnit: pricedItem.discountPerUnit,
+      quantity: pricedItem.quantity,
+      totalPrice: pricedItem.totalPrice,
+      totalSavings: pricedItem.totalSavings,
+      image: String(row.product_image || ''),
     });
   }
-
   const pricing = calculateOrderPricing(subtotal);
-
-  return {
-    customerId,
-    items,
-    itemCount,
-    subtotal: pricing.subtotal,
-    totalSavings,
-    discount: pricing.discount,
-    deliveryFee: pricing.deliveryFee,
-    isFreeShipping: pricing.isFreeShipping,
-    freeShippingThreshold: pricing.freeShippingThreshold,
-    totalPayable: pricing.totalPayable,
-    currency: 'INR',
-  };
+  return { customerId, items, itemCount, subtotal: pricing.subtotal, totalSavings,
+    discount: pricing.discount, deliveryFee: pricing.deliveryFee,
+    isFreeShipping: pricing.isFreeShipping, freeShippingThreshold: pricing.freeShippingThreshold,
+    totalPayable: pricing.totalPayable, currency: 'INR' };
 }
-
 export function createOrder(
   customer: SafeCustomer,
   input: CreateOrderInput
@@ -373,6 +398,7 @@ export function createOrder(
     let rawItems: {
       productId: string;
       quantity: number;
+      variantId?: string | undefined;
       variant?: string | undefined;
       potType?: string | undefined;
     }[] = [];
@@ -383,6 +409,7 @@ export function createOrder(
         {
           productId: input.buyNowItem.productId,
           quantity: input.buyNowItem.quantity ?? 1,
+          variantId: input.buyNowItem.variantId,
           variant: input.buyNowItem.variant,
           potType: input.buyNowItem.potType,
         },
@@ -392,13 +419,14 @@ export function createOrder(
       rawItems = input.items.map((i) => ({
         productId: i.productId,
         quantity: i.quantity ?? 1,
+        variantId: i.variantId,
         variant: i.variant,
         potType: i.potType,
       }));
     } else {
       isBuyNow = false;
       const [cartRows] = await pool.query<RowDataPacket[]>(
-        `SELECT ci.product_id, ci.variant, ci.pot_type, ci.quantity
+        `SELECT ci.product_id, ci.variant_id, ci.variant, ci.pot_type, ci.quantity
          FROM cart_items ci
          WHERE ci.customer_id = ?
          ORDER BY ci.created_at ASC`,
@@ -411,6 +439,7 @@ export function createOrder(
 
       rawItems = cartRows.map((r) => ({
         productId: r['product_id'],
+        variantId: r['variant_id'] || undefined,
         quantity: Number(r['quantity']),
         variant: r['variant'] || undefined,
         potType: r['pot_type'] || undefined,
@@ -440,7 +469,7 @@ export function createOrder(
       // Validate products and lock rows FOR UPDATE to prevent race conditions
       for (const item of rawItems) {
         const [prodRows] = await connection.query<RowDataPacket[]>(
-          `SELECT id, name, category, price, original_price, price_numeric, stock, image
+          `SELECT id, name, category, price, original_price, price_numeric, stock, variant_type, image
            FROM products
            WHERE id = ?
            FOR UPDATE`,
@@ -452,7 +481,14 @@ export function createOrder(
           throw new Error(`PRODUCT_NOT_FOUND: Product '${item.productId}' no longer exists`);
         }
 
-        const currentStock = Number(prod['stock']);
+        let selectedVariant: RowDataPacket | undefined;
+        if (String(prod['variant_type'] || 'None') !== 'None') {
+          if (!item.variantId) throw new Error('VARIANT_REQUIRED: Please select a product variant');
+          const [variantRows] = await connection.query<RowDataPacket[]>('SELECT id, label, price, original_price, stock FROM product_variants WHERE id = ? AND product_id = ? AND is_active = 1 FOR UPDATE', [item.variantId, prod['id']]);
+          selectedVariant = variantRows[0];
+          if (!selectedVariant) throw new Error('VARIANT_NOT_FOUND: Selected product variant is unavailable');
+        }
+        const currentStock = selectedVariant ? Number(selectedVariant['stock']) : Number(prod['stock']);
         if (currentStock <= 0) {
           throw new Error(
             `OUT_OF_STOCK: Product '${prod['name']}' is currently out of stock (available stock: 0)`
@@ -465,8 +501,8 @@ export function createOrder(
         }
 
         // Server-side calculation only - never trust frontend prices
-        const priceNumeric = Number(prod['price_numeric']);
-        const origNumeric = parsePriceNumeric(prod['original_price']);
+        const priceNumeric = selectedVariant ? Number(selectedVariant['price']) : Number(prod['price_numeric']);
+        const origNumeric = parsePriceNumeric(selectedVariant ? selectedVariant['original_price'] : prod['original_price']);
         const hasOffer = origNumeric !== undefined && origNumeric > priceNumeric;
         const normalPrice = hasOffer ? origNumeric! : priceNumeric;
         const effectivePrice = priceNumeric;
@@ -479,8 +515,9 @@ export function createOrder(
 
         orderItems.push({
           productId: prod['id'],
+          variantId: selectedVariant ? String(selectedVariant['id']) : undefined,
           productName: prod['name'],
-          variant: item.variant,
+          variant: selectedVariant ? String(selectedVariant['label']) : item.variant,
           potType: item.potType,
           price: effectivePrice,
           originalPrice: hasOffer ? normalPrice : undefined,
@@ -493,6 +530,7 @@ export function createOrder(
 
         orderProducts.push({
           productId: prod['id'],
+          variantId: selectedVariant ? String(selectedVariant['id']) : undefined,
           productName: prod['name'],
           quantity: item.quantity,
           price: effectivePrice,
@@ -500,8 +538,8 @@ export function createOrder(
 
         // Decrement stock in MySQL inside transaction
         await connection.query(
-          'UPDATE products SET stock = stock - ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?',
-          [item.quantity, prod['id']]
+          selectedVariant ? 'UPDATE product_variants SET stock = stock - ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?' : 'UPDATE products SET stock = stock - ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?',
+          [item.quantity, selectedVariant ? selectedVariant['id'] : prod['id']]
         );
       }
 
@@ -566,13 +604,14 @@ export function createOrder(
       for (const item of orderItems) {
         await connection.query(
           `INSERT INTO order_items (
-            order_id, product_id, product_name, variant, pot_type, price,
+            order_id, product_id, variant_id, product_name, variant, pot_type, price,
             original_price, discount_per_unit, quantity, total_price, total_savings,
             image, created_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           [
             orderId,
             item.productId,
+            item.variantId || null,
             item.productName,
             item.variant || null,
             item.potType || null,
@@ -766,8 +805,10 @@ export function cancelOrder(
       if (!row.stock_restored) {
         for (const item of itemRows) {
           await connection.query(
-            'UPDATE products SET stock = stock + ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?',
-            [item.quantity, item.product_id]
+            item.variant_id
+              ? 'UPDATE product_variants SET stock = stock + ?, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND product_id = ?'
+              : 'UPDATE products SET stock = stock + ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?',
+            item.variant_id ? [item.quantity, item.variant_id, item.product_id] : [item.quantity, item.product_id]
           );
         }
       }
@@ -952,8 +993,10 @@ export function updateOrderStatusByAdmin(
       if (newStatus === 'cancelled' && !stockRestored) {
         for (const item of itemRows) {
           await connection.query(
-            'UPDATE products SET stock = stock + ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?',
-            [item.quantity, item.product_id]
+            item.variant_id
+              ? 'UPDATE product_variants SET stock = stock + ?, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND product_id = ?'
+              : 'UPDATE products SET stock = stock + ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?',
+            item.variant_id ? [item.quantity, item.variant_id, item.product_id] : [item.quantity, item.product_id]
           );
         }
         stockRestored = true;

@@ -1,5 +1,6 @@
 export interface CartItem {
   productId: string;
+  variantId?: string | undefined;
   name: string;
   variant?: string | undefined;
   potType?: string | undefined;
@@ -27,12 +28,14 @@ export interface CartSummary {
 export type AddToCartInput = {
   customerId?: string | undefined;
   productId: string;
+  variantId?: string | undefined;
   quantity?: number | undefined;
   variant?: string | undefined;
   potType?: string | undefined;
 };
 
 export type UpdateCartItemInput = {
+  variantId?: string | undefined;
   customerId?: string | undefined;
   productId?: string | undefined;
   quantity: number;

@@ -31,6 +31,7 @@ export const ORDER_STATUSES: readonly OrderStatus[] = [
 export interface OrderItem {
   id?: number | undefined;
   productId: string;
+  variantId?: string | undefined;
   productName: string;
   variant?: string | undefined;
   potType?: string | undefined;
@@ -45,6 +46,9 @@ export interface OrderItem {
 
 export interface OrderProduct {
   productId: string;
+  variantId?: string | undefined;
+  variant?: string | undefined;
+  originalPrice?: number | undefined;
   productName: string;
   quantity: number;
   price: number;
@@ -81,6 +85,7 @@ export interface Order {
 
 export interface BuyNowItemInput {
   productId: string;
+  variantId?: string | undefined;
   quantity?: number | undefined;
   variant?: string | undefined;
   potType?: string | undefined;

@@ -43,7 +43,8 @@ function resolveBadgeVariant(badge?: string | null): WishlistBadgeVariant {
 
 function mapRowToWishlistItem(row: WishlistRow): WishlistItem {
   const price = Number(row.price_numeric) || parsePriceNumeric(row.price);
-  const originalPrice = parsePriceNumeric(row.original_price) || price;
+  const parsedOriginalPrice = parsePriceNumeric(row.original_price);
+  const originalPrice = parsedOriginalPrice > price ? parsedOriginalPrice : undefined;
   const subtitleDesc = row.subtitle
     ? `${row.subtitle} · ${row.category}`
     : (row.description || '');
@@ -55,7 +56,7 @@ function mapRowToWishlistItem(row: WishlistRow): WishlistItem {
     badgeVariant: resolveBadgeVariant(row.badge),
     description: subtitleDesc,
     price,
-    originalPrice,
+    ...(originalPrice !== undefined ? { originalPrice } : {}),
     image: row.image,
     isFavorite: true,
     addedAt: row.created_at instanceof Date ? row.created_at.toISOString() : String(row.created_at),
@@ -125,7 +126,8 @@ export const addToWishlist = async (
   const updatedWishlist = await getWishlist(customerId);
   const foundItem = updatedWishlist.items.find((i) => i.productId === product.id);
 
-  const originalPrice = parsePriceNumeric(product.originalPrice) || product.priceNumeric;
+  const parsedOriginalPrice = parsePriceNumeric(product.originalPrice);
+  const originalPrice = parsedOriginalPrice > product.priceNumeric ? parsedOriginalPrice : undefined;
   const description = product.subtitle
     ? `${product.subtitle} · ${product.category}`
     : product.description;
@@ -137,7 +139,7 @@ export const addToWishlist = async (
     badgeVariant: resolveBadgeVariant(product.badge),
     description,
     price: product.priceNumeric,
-    originalPrice,
+    ...(originalPrice !== undefined ? { originalPrice } : {}),
     image: product.image,
     isFavorite: true,
     addedAt: new Date().toISOString(),

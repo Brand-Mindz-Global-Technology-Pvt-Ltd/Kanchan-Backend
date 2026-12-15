@@ -1,4 +1,4 @@
-import type { RowDataPacket, ResultSetHeader } from 'mysql2/promise';
+import type { RowDataPacket, ResultSetHeader, PoolConnection } from 'mysql2/promise';
 import { pool } from '../config/db.ts';
 import type { CartItem, CartSummary, AddToCartInput } from '../types/cart.types.ts';
 
@@ -23,8 +23,15 @@ interface CartItemRow extends RowDataPacket {
   current_price_numeric: string | number;
   current_original_price_str: string;
   product_stock: number;
+  variant_price?: string | number | null;
+  variant_original_price?: string | number | null;
+  variant_stock?: string | number | null;
 }
 
+/** Must stay in sync with the MariaDB generated cart_identity_key column. */
+export function buildCartIdentityKey(variantId: string | null | undefined, variantLabel: string): string {
+  return variantId ? `variant:${variantId}` : `label:${variantLabel}`;
+}
 const FREE_SHIPPING_THRESHOLD = 0;
 const STANDARD_DELIVERY_FEE = 0;
 
@@ -41,7 +48,9 @@ function parsePriceNumeric(priceStr?: string | number | null): number | undefine
 
 function mapRowToCartItem(row: CartItemRow): CartItem {
   const currentLivePrice =
-    row.current_price_numeric !== null &&
+    row.variant_price !== null && row.variant_price !== undefined && !Number.isNaN(Number(row.variant_price))
+      ? Number(row.variant_price)
+      : row.current_price_numeric !== null &&
     row.current_price_numeric !== undefined &&
     !Number.isNaN(Number(row.current_price_numeric))
       ? Number(row.current_price_numeric)
@@ -54,7 +63,7 @@ function mapRowToCartItem(row: CartItemRow): CartItem {
       : undefined;
   const unitPrice = currentLivePrice ?? storedSnapshotPrice ?? 0;
 
-  const currentOrigPrice = parsePriceNumeric(row.current_original_price_str);
+  const currentOrigPrice = parsePriceNumeric(row.variant_original_price ?? row.current_original_price_str);
   const storedOrigPrice =
     row.original_price !== null &&
     row.original_price !== undefined &&
@@ -69,6 +78,7 @@ function mapRowToCartItem(row: CartItemRow): CartItem {
 
   return {
     productId: row.product_id,
+    variantId: row.variant_id ?? undefined,
     name: row.product_name,
     variant: row.variant ? row.variant : undefined,
     potType: row.pot_type ? row.pot_type : undefined,
@@ -119,6 +129,7 @@ export function getCart(customerId: string): Promise<CartSummary> & CartSummary 
         c.id as cart_item_id,
         c.customer_id,
         c.product_id,
+        c.variant_id,
         c.variant,
         c.pot_type,
         c.price,
@@ -130,9 +141,11 @@ export function getCart(customerId: string): Promise<CartSummary> & CartSummary 
         p.image as product_image,
         p.price_numeric as current_price_numeric,
         p.original_price as current_original_price_str,
-        p.stock as product_stock
+        p.stock as product_stock,
+        v.price as variant_price, v.original_price as variant_original_price, v.stock as variant_stock
       FROM cart_items c
       JOIN products p ON c.product_id = p.id
+      LEFT JOIN product_variants v ON c.variant_id = v.id
       WHERE c.customer_id = ?
       ORDER BY c.created_at ASC, c.id ASC`,
       [customerId]
@@ -167,70 +180,79 @@ export function addItemToCart(
     : calculateCartSummary(customerId, []);
 
   const promise = (async () => {
-    // 1. Validate product existence in MySQL
-    const [prodRows] = await pool.query<RowDataPacket[]>(
-      'SELECT id, name, price_numeric, original_price, stock, image FROM products WHERE id = ? LIMIT 1',
-      [input.productId.trim()]
-    );
-    const product = prodRows[0];
-    if (!product) {
-      throw new Error(`PRODUCT_NOT_FOUND: Product with ID '${input.productId}' does not exist`);
-    }
-
-    const stock = Number(product['stock']) || 0;
-    const name = String(product['name']);
-    const priceNumeric = Number(product['price_numeric']) || 0;
-    const origNumeric = parsePriceNumeric(product['original_price']);
-    const originalPrice = origNumeric && origNumeric > priceNumeric ? origNumeric : null;
-
-    if (stock <= 0) {
-      throw new Error(`OUT_OF_STOCK: Product '${name}' is out of stock (available stock: 0)`);
-    }
-
-    const normVariant = input.variant ? input.variant.trim() : '';
-    const normPotType = input.potType ? input.potType.trim() : '';
-
-    // Check existing item in MySQL
-    const [existingRows] = await pool.query<RowDataPacket[]>(
-      'SELECT id, quantity FROM cart_items WHERE customer_id = ? AND product_id = ? AND variant = ? AND pot_type = ? LIMIT 1',
-      [customerId, product['id'], normVariant, normPotType]
-    );
-
-    const existingRow = existingRows[0];
-    const currentQtyInCart = existingRow ? Number(existingRow['quantity']) : 0;
-    const newTotalQuantity = currentQtyInCart + quantityToAdd;
-
-    if (newTotalQuantity > stock) {
-      throw new Error(
-        `STOCK_LIMIT_EXCEEDED: Requested quantity (${newTotalQuantity}) exceeds available stock (${stock}) for '${name}'`
+    const connection: PoolConnection = await pool.getConnection();
+    try {
+      await connection.beginTransaction();
+      // Serialize additions for the product. This closes the read-then-insert race.
+      const [prodRows] = await connection.query<RowDataPacket[]>(
+        'SELECT id, name, price_numeric, original_price, stock, image, variant_type FROM products WHERE id = ? LIMIT 1 FOR UPDATE',
+        [input.productId.trim()]
       );
-    }
+      const product = prodRows[0];
+      if (!product) throw new Error(`PRODUCT_NOT_FOUND: Product with ID '${input.productId}' does not exist`);
 
-    const now = new Date();
-    if (existingRow) {
-      await pool.query<ResultSetHeader>(
-        'UPDATE cart_items SET quantity = ?, price = ?, original_price = ?, updated_at = ? WHERE id = ?',
-        [newTotalQuantity, priceNumeric, originalPrice, now, existingRow['id']]
-      );
-    } else {
-      await pool.query<ResultSetHeader>(
-        `INSERT INTO cart_items (customer_id, product_id, variant, pot_type, price, original_price, quantity, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        [customerId, product['id'], normVariant, normPotType, priceNumeric, originalPrice, quantityToAdd, now, now]
-      );
-    }
+      let selectedVariant: RowDataPacket | undefined;
+      if (String(product['variant_type'] || 'None') !== 'None') {
+        if (!input.variantId) throw new Error('VARIANT_REQUIRED: Please select a product variant');
+        const [variantRows] = await connection.query<RowDataPacket[]>(
+          'SELECT id, label, price, original_price, stock FROM product_variants WHERE id = ? AND product_id = ? AND is_active = 1 LIMIT 1 FOR UPDATE',
+          [input.variantId, product['id']]
+        );
+        selectedVariant = variantRows[0];
+        if (!selectedVariant) throw new Error('VARIANT_NOT_FOUND: Selected product variant is unavailable');
+      }
 
-    const cart = await getCart(customerId);
-    return { cart };
+      const stock = selectedVariant ? Number(selectedVariant['stock']) : Number(product['stock']) || 0;
+      const name = String(product['name']);
+      const priceNumeric = selectedVariant ? Number(selectedVariant['price']) : Number(product['price_numeric']) || 0;
+      const origNumeric = parsePriceNumeric(selectedVariant ? selectedVariant['original_price'] : product['original_price']);
+      const originalPrice = origNumeric && origNumeric > priceNumeric ? origNumeric : null;
+      if (stock <= 0) throw new Error(`OUT_OF_STOCK: Product '${name}' is out of stock (available stock: 0)`);
+
+      const normVariant = selectedVariant ? String(selectedVariant['label']) : (input.variant ? input.variant.trim() : '');
+      const normPotType = input.potType ? input.potType.trim() : '';
+      const identityKey = buildCartIdentityKey(selectedVariant ? String(selectedVariant['id']) : null, normVariant);
+      const [existingRows] = await connection.query<RowDataPacket[]>(
+        'SELECT id, quantity FROM cart_items WHERE customer_id = ? AND product_id = ? AND cart_identity_key = ? AND pot_type = ? LIMIT 1 FOR UPDATE',
+        [customerId, product['id'], identityKey, normPotType]
+      );
+      const existingRow = existingRows[0];
+      const currentQtyInCart = existingRow ? Number(existingRow['quantity']) : 0;
+      const newTotalQuantity = currentQtyInCart + quantityToAdd;
+      if (newTotalQuantity > stock) {
+        throw new Error(`STOCK_LIMIT_EXCEEDED: Requested quantity (${newTotalQuantity}) exceeds available stock (${stock}) for '${name}'`);
+      }
+
+      const now = new Date();
+      if (existingRow) {
+        await connection.query<ResultSetHeader>(
+          'UPDATE cart_items SET quantity = ?, price = ?, original_price = ?, updated_at = ? WHERE id = ?',
+          [newTotalQuantity, priceNumeric, originalPrice, now, existingRow['id']]
+        );
+      } else {
+        await connection.query<ResultSetHeader>(
+          `INSERT INTO cart_items (customer_id, product_id, variant_id, variant, pot_type, price, original_price, quantity, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          [customerId, product['id'], selectedVariant ? selectedVariant['id'] : null, normVariant, normPotType, priceNumeric, originalPrice, quantityToAdd, now, now]
+        );
+      }
+      await connection.commit();
+      return { cart: await getCart(customerId) };
+    } catch (error) {
+      await connection.rollback();
+      throw error;
+    } finally {
+      connection.release();
+    }
   })();
 
   return Object.assign(promise, { cart: fallbackSummary }) as any;
 }
-
 export function updateCartItemQuantity(
   customerId: string,
   productId: string,
   quantity: number,
+  variantId?: string,
   variant?: string,
   potType?: string
 ): (Promise<CartSummary | null> & CartSummary) | null {
@@ -248,15 +270,19 @@ export function updateCartItemQuantity(
     const normPotType = potType !== undefined ? potType.trim() : null;
 
     let query = `
-      SELECT c.id, c.quantity, p.id as product_id, p.name as product_name, p.stock, p.price_numeric, p.original_price as prod_orig_price
+      SELECT c.id, c.quantity, p.id as product_id, p.name as product_name, COALESCE(v.stock, p.stock) as stock, COALESCE(v.price, p.price_numeric) as price_numeric, COALESCE(v.original_price, p.original_price) as prod_orig_price
       FROM cart_items c
       JOIN products p ON c.product_id = p.id
+      LEFT JOIN product_variants v ON c.variant_id = v.id
       WHERE c.customer_id = ? AND c.product_id = ?
     `;
     const params: (string | number)[] = [customerId, productId.trim()];
 
-    if (normVariant !== null) {
-      query += ' AND c.variant = ?';
+    if (variantId) {
+      query += ' AND c.variant_id = ?';
+      params.push(variantId);
+    } else if (normVariant !== null) {
+      query += ' AND variant = ?';
       params.push(normVariant);
     }
     if (normPotType !== null) {
@@ -313,6 +339,7 @@ export function updateCartItemQuantity(
 export function removeCartItem(
   customerId: string,
   productId: string,
+  variantId?: string,
   variant?: string,
   potType?: string
 ): (Promise<CartSummary | null> & CartSummary) | null {
@@ -328,7 +355,10 @@ export function removeCartItem(
     let query = 'SELECT id FROM cart_items WHERE customer_id = ? AND product_id = ?';
     const params: (string | number)[] = [customerId, productId.trim()];
 
-    if (normVariant !== null) {
+    if (variantId) {
+      query += ' AND variant_id = ?';
+      params.push(variantId);
+    } else if (normVariant !== null) {
       query += ' AND variant = ?';
       params.push(normVariant);
     }

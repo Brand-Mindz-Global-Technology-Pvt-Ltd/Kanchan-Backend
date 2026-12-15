@@ -7,7 +7,7 @@ export interface WishlistItem {
   badgeVariant?: WishlistBadgeVariant | undefined;
   description: string;
   price: number;
-  originalPrice: number;
+  originalPrice?: number;
   image: string;
   isFavorite: boolean;
   addedAt: string;
