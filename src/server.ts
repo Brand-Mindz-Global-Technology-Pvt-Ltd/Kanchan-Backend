@@ -13,6 +13,7 @@ import { handleOrderRoutes } from './routes/order.routes.ts';
 import { handlePaymentRoutes } from './routes/payment.routes.ts';
 import { handleUploadRoutes } from './routes/upload.routes.ts';
 import { handleReviewRoutes } from './routes/review.routes.ts';
+import { handleCouponRoutes } from './routes/coupon.routes.ts';
 import { testDbConnection } from './config/db.ts';
 
 try {
@@ -63,6 +64,10 @@ const server = http.createServer(async (req: IncomingMessage, res: ServerRespons
     }
 
     if (await handleReviewRoutes(req, res, url)) {
+      return;
+    }
+
+    if (await handleCouponRoutes(req, res, url)) {
       return;
     }
 

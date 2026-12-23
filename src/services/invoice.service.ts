@@ -40,7 +40,7 @@ function assetPath(fileName: string): string {
 }
 
 function money(value: number): string {
-  return `₹${Number(value || 0).toLocaleString('en-IN', {
+  return `\u20B9${Number(value || 0).toLocaleString('en-IN', {
     minimumFractionDigits: 2,
     maximumFractionDigits: 2,
   })}`;
@@ -131,7 +131,7 @@ export async function generateInvoicePdf(order: Order): Promise<Buffer> {
   }
   doc.font('NotoSans-Bold').fontSize(21).text('Kanchan Garden', LEFT + 120, 47);
   doc.font('NotoSans-Regular').fontSize(8.5).fillColor(MUTED)
-    .text('+91 8754461144  •  kanchangarden2026@gmail.com', LEFT + 120, 76)
+    .text('+91 8754461144  \u2022  kanchangarden2026@gmail.com', LEFT + 120, 76)
     .text('https://organicterracegarden.com/', LEFT + 120, 90);
 
   doc.font('NotoSans-Bold').fontSize(24).fillColor(GREEN)
@@ -189,7 +189,7 @@ export async function generateInvoicePdf(order: Order): Promise<Buffer> {
     doc.text(productText, LEFT + 28, y, { width: 185, lineGap: 2 });
     doc.text(String(item.quantity), LEFT + 225, y, { width: 30, align: 'right' });
     doc.text(money(item.price), LEFT + 265, y, { width: 72, align: 'right' });
-    doc.text(item.discountPerUnit > 0 ? money(item.discountPerUnit * item.quantity) : '—', LEFT + 345, y, {
+    doc.text(item.discountPerUnit > 0 ? money(item.discountPerUnit * item.quantity) : '\u2014', LEFT + 345, y, {
       width: 72,
       align: 'right',
     });
@@ -202,29 +202,32 @@ export async function generateInvoicePdf(order: Order): Promise<Buffer> {
   if (doc.y + 150 > PAGE_HEIGHT - 80) doc.addPage();
   doc.moveDown(1);
   const summaryTop = doc.y;
-  doc.roundedRect(LEFT + 300, summaryTop, CONTENT_WIDTH - 300, 137, 6).fill(PALE_GREEN);
-  doc.font('NotoSans-Bold').fontSize(10).fillColor(GREEN).text('ORDER SUMMARY', LEFT + 316, summaryTop + 14);
   const summary: Array<[string, string]> = [
     ['Subtotal', money(order.subtotal)],
     ['Savings', order.totalSavings > 0 ? `-${money(order.totalSavings)}` : money(0)],
+    ...(order.couponCode ? [[`Coupon (${order.couponCode})`, `-${money(order.couponDiscountAmount || 0)}`] as [string, string]] : []),
     ['Delivery charge', money(order.deliveryFee)],
   ];
+  const summaryHeight = 77 + summary.length * 20;
+  doc.roundedRect(LEFT + 300, summaryTop, CONTENT_WIDTH - 300, summaryHeight, 6).fill(PALE_GREEN);
+  doc.font('NotoSans-Bold').fontSize(10).fillColor(GREEN).text('ORDER SUMMARY', LEFT + 316, summaryTop + 14);
   summary.forEach(([label, value], index) => {
     const y = summaryTop + 38 + index * 20;
     doc.font('NotoSans-Regular').fontSize(8.5).fillColor(MUTED).text(label, LEFT + 316, y);
     doc.text(value, LEFT + 400, y, { width: 104, align: 'right' });
   });
-  doc.moveTo(LEFT + 316, summaryTop + 99).lineTo(LEFT + CONTENT_WIDTH - 16, summaryTop + 99)
+  const totalDividerY = summaryTop + 39 + summary.length * 20;
+  const grandTotalY = totalDividerY + 12;
+  doc.moveTo(LEFT + 316, totalDividerY).lineTo(LEFT + CONTENT_WIDTH - 16, totalDividerY)
     .strokeColor(BORDER).stroke();
-  doc.font('NotoSans-Bold').fontSize(11).fillColor(GREEN).text('Grand total', LEFT + 316, summaryTop + 111);
-  doc.text(money(order.totalAmount), LEFT + 400, summaryTop + 111, { width: 104, align: 'right' });
-
+  doc.font('NotoSans-Bold').fontSize(11).fillColor(GREEN).text('Grand total', LEFT + 316, grandTotalY);
+  doc.text(money(order.totalAmount), LEFT + 400, grandTotalY, { width: 104, align: 'right' });
   const paymentTop = summaryTop;
   doc.font('NotoSans-Bold').fontSize(9.5).fillColor(GREEN).text('PAYMENT', LEFT, paymentTop + 12);
   doc.font('NotoSans-Regular').fontSize(9).fillColor(MUTED)
     .text(`Method: ${order.paymentMethod === 'cod' ? 'Cash on Delivery' : 'Online Payment'}`, LEFT, paymentTop + 35)
     .text(`Status: ${order.paymentMethod === 'cod' && order.paymentStatus === 'pending'
-      ? 'Payment Pending – Cash on Delivery'
+      ? 'Payment Pending \u2013 Cash on Delivery'
       : order.paymentStatus}`, LEFT, paymentTop + 53)
     .text(`Order status: ${order.orderStatus}`, LEFT, paymentTop + 71);
 

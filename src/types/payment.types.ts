@@ -17,11 +17,14 @@ export interface PrepareOnlinePaymentInput {
   buyNowItem?: BuyNowItemInput | undefined;
   items?: BuyNowItemInput[] | undefined;
   idempotencyKey?: string | undefined;
+  couponCode?: string | undefined;
 }
 
 export interface CheckoutSnapshotPayload {
   source: 'cart' | 'buy_now';
   items: OrderItem[];
+  couponCode?: string | undefined;
+  couponDiscountAmount?: number | undefined;
 }
 
 export interface PreparedOnlinePaymentResponse {

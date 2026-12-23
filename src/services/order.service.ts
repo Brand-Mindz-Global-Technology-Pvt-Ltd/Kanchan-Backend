@@ -14,6 +14,8 @@ import type {
 import type { SafeCustomer } from '../types/customer.types.ts';
 import type { CustomerAddress } from '../types/address.types.ts';
 import * as cartService from './cart.service.ts';
+import { COUPON_FEATURE_ENABLED } from '../config/features.ts';
+import { applyCouponToSummary, calculateCouponSnapshot } from './coupon.checkout.service.ts';
 
 interface OrderRow extends RowDataPacket {
   id: string;
@@ -28,6 +30,8 @@ interface OrderRow extends RowDataPacket {
   item_count: number;
   subtotal: string | number;
   total_savings: string | number;
+  coupon_code?: string | null;
+  coupon_discount_amount?: string | number | null;
   delivery_fee: string | number;
   free_shipping_threshold: string | number;
   total_amount: string | number;
@@ -56,6 +60,8 @@ interface OrderItemRow extends RowDataPacket {
   quantity: number;
   total_price: string | number;
   total_savings: string | number;
+  coupon_code?: string | null;
+  coupon_discount_amount?: string | number | null;
   image: string;
   created_at: Date | string;
 }
@@ -222,6 +228,8 @@ function mapRowToOrder(row: OrderRow, items: OrderItem[]): Order {
     itemCount: row.item_count,
     subtotal: Number(row.subtotal),
     totalSavings: Number(row.total_savings),
+    ...(row.coupon_code ? { couponCode: String(row.coupon_code) } : {}),
+    ...(row.coupon_discount_amount !== null && row.coupon_discount_amount !== undefined ? { couponDiscountAmount: Number(row.coupon_discount_amount) } : {}),
     deliveryFee: Number(row.delivery_fee),
     freeShippingThreshold: Number(row.free_shipping_threshold),
     totalAmount: Number(row.total_amount),
@@ -245,7 +253,7 @@ function mapRowToOrder(row: OrderRow, items: OrderItem[]): Order {
   };
 }
 
-export async function getCheckoutSummary(customerId: string): Promise<CheckoutPricingSummary> {
+export async function getCheckoutSummary(customerId: string, couponCode?: string): Promise<CheckoutPricingSummary> {
   const [rows] = await pool.query<CheckoutCartRow[]>(
     `SELECT c.product_id, c.variant_id, c.variant, c.pot_type, c.quantity,
        p.name as product_name, p.price_numeric as product_price_numeric,
@@ -286,10 +294,12 @@ export async function getCheckoutSummary(customerId: string): Promise<CheckoutPr
     });
   }
   const pricing = calculateOrderPricing(subtotal);
-  return { customerId, items, itemCount, subtotal: pricing.subtotal, totalSavings,
+  let summary: CheckoutPricingSummary = { customerId, items, itemCount, subtotal: pricing.subtotal, totalSavings,
     discount: pricing.discount, deliveryFee: pricing.deliveryFee,
     isFreeShipping: pricing.isFreeShipping, freeShippingThreshold: pricing.freeShippingThreshold,
     totalPayable: pricing.totalPayable, currency: 'INR' };
+  if (COUPON_FEATURE_ENABLED && couponCode?.trim()) { summary = applyCouponToSummary(summary, await calculateCouponSnapshot(couponCode, summary.subtotal)); }
+  return summary;
 }
 export function createOrder(
   customer: SafeCustomer,

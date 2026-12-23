@@ -31,6 +31,9 @@ import type {
 } from '../types/payment.types.ts';
 import * as cartService from './cart.service.ts';
 import * as orderService from './order.service.ts';
+import { COUPON_FEATURE_ENABLED } from '../config/features.ts';
+import { calculateCouponSnapshot, finalizeCouponUsage, releaseCouponReservation, reserveCoupon, updateCouponReservationGatewayExpiry, type CouponSnapshot } from './coupon.checkout.service.ts';
+import { persistVerifiedCouponConflict } from './payment.reconciliation.service.ts';
 
 interface PaymentRow extends RowDataPacket {
   id: string;
@@ -44,6 +47,10 @@ interface PaymentRow extends RowDataPacket {
   idempotency_key: string | null;
   subtotal: string | number;
   total_savings: string | number;
+  coupon_id?: string | null;
+  coupon_code?: string | null;
+  coupon_discount_amount?: string | number | null;
+  coupon_snapshot_json?: unknown;
   delivery_fee: string | number;
   total_amount: string | number;
   amount_paise: string | number;
@@ -458,10 +465,16 @@ export async function prepareOnlinePayment(
   }
 
   const pricingCalc = orderService.calculateOrderPricing(subtotal);
+  let couponSnapshot: CouponSnapshot | undefined;
+  if (COUPON_FEATURE_ENABLED && input.couponCode?.trim()) {
+    couponSnapshot = await calculateCouponSnapshot(input.couponCode, pricingCalc.subtotal);
+    pricingCalc.discount = couponSnapshot.discountAmount;
+    pricingCalc.totalPayable = Number(Math.max(0, pricingCalc.subtotal - couponSnapshot.discountAmount + pricingCalc.deliveryFee).toFixed(2));
+  }
   const amountPaise = Math.round(pricingCalc.totalPayable * 100);
   if (!Number.isInteger(amountPaise) || amountPaise < 100) {
     throw new Error(
-      'MINIMUM_PAYMENT_AMOUNT: Online payment requires a payable total of at least ₹1.00'
+      'MINIMUM_PAYMENT_AMOUNT: Online payment requires a payable total of at least \u20B91.00'
     );
   }
 
@@ -476,6 +489,7 @@ export async function prepareOnlinePayment(
     isFreeShipping: pricingCalc.isFreeShipping,
     freeShippingThreshold: pricingCalc.freeShippingThreshold,
     totalPayable: pricingCalc.totalPayable,
+    ...(couponSnapshot ? { couponCode: couponSnapshot.code, couponDiscountAmount: couponSnapshot.discountAmount } : {}),
     currency: 'INR',
   };
 
@@ -557,28 +571,20 @@ export async function prepareOnlinePayment(
     }
 
     try {
-      await connection.query(
-        `INSERT INTO payments (
-          id, order_id, customer_id, delivery_address_id, provider,
-          merchant_transaction_id, idempotency_key, subtotal, total_savings,
-          delivery_fee, total_amount, amount_paise, currency, status,
-          checkout_url, items_snapshot_json, delivery_address_snapshot_json
-        ) VALUES (?, NULL, ?, ?, 'phonepe', ?, ?, ?, ?, ?, ?, ?, 'INR', 'initiated', NULL, ?, ?)`,
-        [
-          paymentId,
-          customer.id,
-          addressId,
-          merchantOrderId,
-          normalizedIdempotencyKey,
-          pricingCalc.subtotal,
-          totalSavings,
-          pricingCalc.deliveryFee,
-          pricingCalc.totalPayable,
-          amountPaise,
-          JSON.stringify(snapshotPayload),
-          JSON.stringify(deliveryAddressSnapshot),
-        ]
-      );
+      if (couponSnapshot) {
+        await connection.query(
+          `INSERT INTO payments (id, order_id, customer_id, delivery_address_id, provider, merchant_transaction_id, idempotency_key, subtotal, total_savings, coupon_id, coupon_code, coupon_discount_amount, coupon_snapshot_json, delivery_fee, total_amount, amount_paise, currency, status, checkout_url, items_snapshot_json, delivery_address_snapshot_json)
+           VALUES (?, NULL, ?, ?, 'phonepe', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'INR', 'initiated', NULL, ?, ?)`,
+          [paymentId, customer.id, addressId, merchantOrderId, normalizedIdempotencyKey, pricingCalc.subtotal, totalSavings, couponSnapshot.id, couponSnapshot.code, couponSnapshot.discountAmount, JSON.stringify(couponSnapshot), pricingCalc.deliveryFee, pricingCalc.totalPayable, amountPaise, JSON.stringify(snapshotPayload), JSON.stringify(deliveryAddressSnapshot)]
+        );
+        await reserveCoupon(connection, couponSnapshot, paymentId, customer.id, null);
+      } else {
+        await connection.query(
+          `INSERT INTO payments (id, order_id, customer_id, delivery_address_id, provider, merchant_transaction_id, idempotency_key, subtotal, total_savings, delivery_fee, total_amount, amount_paise, currency, status, checkout_url, items_snapshot_json, delivery_address_snapshot_json)
+           VALUES (?, NULL, ?, ?, 'phonepe', ?, ?, ?, ?, ?, ?, ?, 'INR', 'initiated', NULL, ?, ?)`,
+          [paymentId, customer.id, addressId, merchantOrderId, normalizedIdempotencyKey, pricingCalc.subtotal, totalSavings, pricingCalc.deliveryFee, pricingCalc.totalPayable, amountPaise, JSON.stringify(snapshotPayload), JSON.stringify(deliveryAddressSnapshot)]
+        );
+      }
       await connection.commit();
     } catch (insertError) {
       await connection.rollback();
@@ -693,6 +699,19 @@ export async function prepareOnlinePayment(
         paymentId,
       ]
     );
+     if (COUPON_FEATURE_ENABLED) {
+       const connection = await pool.getConnection();
+       try {
+         await connection.beginTransaction();
+         await updateCouponReservationGatewayExpiry(connection, paymentId, expiresAtDate);
+         await connection.commit();
+       } catch (error) {
+         await connection.rollback();
+         throw error;
+       } finally {
+         connection.release();
+       }
+     }
 
     return {
       merchantOrderId,
@@ -704,16 +723,23 @@ export async function prepareOnlinePayment(
       reused: false,
     };
   } catch (sdkError) {
-    // Mark failed initiation so the key isn't stranded with checkout_url = NULL
-    await pool.query(
-      `UPDATE payments
-       SET status = 'failed',
-           failure_reason = ?,
-           finalized_at = CURRENT_TIMESTAMP,
-           updated_at = CURRENT_TIMESTAMP
-       WHERE id = ? AND status = 'initiated' AND order_id IS NULL`,
-      ['PhonePe checkout initiation failed', paymentId]
-    ).catch(() => {});
+    // Coupon-backed attempts remain pending on uncertain gateway creation outcomes.
+    // A timeout or malformed response does not prove that PhonePe cannot later succeed.
+    if (COUPON_FEATURE_ENABLED && couponSnapshot) {
+      await pool.query(
+        `UPDATE payments
+         SET status = 'pending', failure_reason = ?, updated_at = CURRENT_TIMESTAMP
+         WHERE id = ? AND status = 'initiated' AND order_id IS NULL`,
+        ['PhonePe checkout initiation outcome is uncertain; awaiting verified gateway status', paymentId]
+      ).catch(() => {});
+    } else {
+      await pool.query(
+        `UPDATE payments
+         SET status = 'failed', failure_reason = ?, finalized_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP
+         WHERE id = ? AND status = 'initiated' AND order_id IS NULL`,
+        ['PhonePe checkout initiation failed', paymentId]
+      ).catch(() => {});
+    }
 
     console.error('PhonePe Standard Checkout initiation failed:', {
       merchantOrderId,
@@ -892,6 +918,7 @@ export async function finalizeVerifiedPhonePeStatus(params: {
           payment.id,
         ]
       );
+      await releaseCouponReservation(connection, payment.id);
       await connection.commit();
       return {
         status: 'failed',
@@ -906,6 +933,7 @@ export async function finalizeVerifiedPhonePeStatus(params: {
       const deliveryAddress = parseJsonColumn<CustomerAddress>(
         payment.delivery_address_snapshot_json
       );
+      const paymentCouponSnapshot = COUPON_FEATURE_ENABLED && payment.coupon_snapshot_json ? parseJsonColumn<CouponSnapshot>(payment.coupon_snapshot_json) : null;
 
       if (!snapshot.items.length || !deliveryAddress) {
         throw new Error(
@@ -986,37 +1014,19 @@ export async function finalizeVerifiedPhonePeStatus(params: {
       const customerEmail = String(custRows[0]?.['email'] || '');
       const customerPhone = deliveryAddress.phone || String(custRows[0]?.['mobile_number'] || '');
 
-      await connection.query(
-        `INSERT INTO orders (
-          id, order_number, customer_id, customer_name, customer_email, customer_phone,
-          customer_address, delivery_address_id, delivery_address_json, item_count,
-          subtotal, total_savings, delivery_fee, free_shipping_threshold, total_amount,
-          payment_method, payment_status, transaction_id, merchant_transaction_id,
-          order_status, order_date, stock_restored, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'online', 'paid', ?, ?, 'confirmed', ?, 0, ?, ?)`,
-        [
-          orderId,
-          orderNumber,
-          payment.customer_id,
-          deliveryAddress.name,
-          customerEmail,
-          customerPhone,
-          formattedAddress,
-          validAddressId,
-          JSON.stringify(deliveryAddress),
-          itemCount,
-          subtotal,
-          totalSavings,
-          deliveryFee,
-          orderService.FREE_SHIPPING_THRESHOLD,
-          totalAmount,
-          gatewayTxnId || null,
-          payment.merchant_transaction_id,
-          orderDateStr,
-          now,
-          now,
-        ]
-      );
+      if (paymentCouponSnapshot) {
+        await connection.query(
+          `INSERT INTO orders (id, order_number, customer_id, customer_name, customer_email, customer_phone, customer_address, delivery_address_id, delivery_address_json, item_count, subtotal, total_savings, coupon_code, coupon_discount_amount, delivery_fee, free_shipping_threshold, total_amount, payment_method, payment_status, transaction_id, merchant_transaction_id, order_status, order_date, stock_restored, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'online', 'paid', ?, ?, 'confirmed', ?, 0, ?, ?)`,
+          [orderId, orderNumber, payment.customer_id, deliveryAddress.name, customerEmail, customerPhone, formattedAddress, validAddressId, JSON.stringify(deliveryAddress), itemCount, subtotal, totalSavings, paymentCouponSnapshot.code, paymentCouponSnapshot.discountAmount, deliveryFee, orderService.FREE_SHIPPING_THRESHOLD, totalAmount, gatewayTxnId || null, payment.merchant_transaction_id, orderDateStr, now, now]
+        );
+      } else {
+        await connection.query(
+          `INSERT INTO orders (id, order_number, customer_id, customer_name, customer_email, customer_phone, customer_address, delivery_address_id, delivery_address_json, item_count, subtotal, total_savings, delivery_fee, free_shipping_threshold, total_amount, payment_method, payment_status, transaction_id, merchant_transaction_id, order_status, order_date, stock_restored, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'online', 'paid', ?, ?, 'confirmed', ?, 0, ?, ?)`,
+          [orderId, orderNumber, payment.customer_id, deliveryAddress.name, customerEmail, customerPhone, formattedAddress, validAddressId, JSON.stringify(deliveryAddress), itemCount, subtotal, totalSavings, deliveryFee, orderService.FREE_SHIPPING_THRESHOLD, totalAmount, gatewayTxnId || null, payment.merchant_transaction_id, orderDateStr, now, now]
+        );
+      }
 
       for (const item of snapshot.items) {
         await connection.query(
@@ -1042,6 +1052,10 @@ export async function finalizeVerifiedPhonePeStatus(params: {
             now,
           ]
         );
+      }
+
+      if (paymentCouponSnapshot) {
+        await finalizeCouponUsage(connection, paymentCouponSnapshot, payment.id, orderId, payment.customer_id);
       }
 
       // Clear ONLY the purchased snapshot items/quantities when prepared from cart
@@ -1104,6 +1118,7 @@ export async function finalizeVerifiedPhonePeStatus(params: {
         itemCount,
         subtotal,
         totalSavings,
+        ...(paymentCouponSnapshot ? { couponCode: paymentCouponSnapshot.code, couponDiscountAmount: paymentCouponSnapshot.discountAmount } : {}),
         deliveryFee,
         freeShippingThreshold: orderService.FREE_SHIPPING_THRESHOLD,
         totalAmount,
@@ -1154,6 +1169,7 @@ export async function finalizeVerifiedPhonePeStatus(params: {
           payment.id,
         ]
       );
+      await releaseCouponReservation(connection, payment.id);
       await connection.commit();
       return {
         status: 'failed',
@@ -1198,6 +1214,26 @@ export async function finalizeVerifiedPhonePeStatus(params: {
       // Ignore rollback errors
     }
 
+    const errorMessage = error instanceof Error ? error.message : 'Unknown payment finalization error';
+    if (errorMessage.startsWith('COUPON_USAGE_RECONCILIATION_REQUIRED') && paymentRowIdForPostRollback) {
+      try {
+        await persistVerifiedCouponConflict({
+          paymentId: paymentRowIdForPostRollback,
+          gatewayTransactionId: gatewayTxnId,
+          statusResponse,
+          reason: errorMessage,
+        });
+        return {
+          status: 'pending',
+          orderId: null,
+          alreadyFinalized: false,
+          gatewayTransactionId: gatewayTxnId,
+          failureReason: 'PhonePe confirmed payment success; order reconciliation requires authorized admin review.',
+        };
+      } catch (reconciliationError) {
+        throw new Error('PAYMENT_RECONCILIATION_PERSISTENCE_FAILED: ' + (reconciliationError instanceof Error ? reconciliationError.message : 'Unable to persist reconciliation record'));
+      }
+    }
     if (postRollbackFailureNote && paymentRowIdForPostRollback) {
       await pool
         .query(

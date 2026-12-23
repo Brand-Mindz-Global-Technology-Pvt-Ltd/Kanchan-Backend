@@ -30,7 +30,7 @@ export const handleOrderRoutes = async (
   // /api/orders/summary (Authoritative server-side checkout pricing preview)
   if (pathname === '/api/orders/summary') {
     if (method === 'GET') {
-      await orderController.getCheckoutSummary(req, res);
+      await orderController.getCheckoutSummary(req, res, url);
       return true;
     }
     sendJson(res, 405, {

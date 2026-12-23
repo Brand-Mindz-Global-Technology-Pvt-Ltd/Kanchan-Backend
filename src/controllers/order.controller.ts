@@ -110,20 +110,23 @@ export const createOrder = async (
 
 export const getCheckoutSummary = async (
   req: IncomingMessage,
-  res: ServerResponse
+  res: ServerResponse,
+  url?: URL
 ): Promise<void> => {
   try {
     const customer = await authenticateRequest(req, res);
     if (!customer) return;
 
-    const summary = await orderService.getCheckoutSummary(customer.id);
+    const couponCode = url?.searchParams.get('couponCode') || undefined;
+    const summary = await orderService.getCheckoutSummary(customer.id, couponCode);
     sendJson(res, 200, {
       success: true,
       data: summary,
     });
   } catch (error) {
     const message = error instanceof Error ? error.message : 'Unknown error';
-    sendJson(res, 500, { success: false, error: message });
+    const status = message.startsWith('INVALID_COUPON') || message.startsWith('MIGRATION_REQUIRED') ? 400 : 500;
+    sendJson(res, status, { success: false, error: message, message: message.replace(/^[A-Z_]+:\\s*/, '') });
   }
 };
 
@@ -143,7 +146,8 @@ export const getOrders = async (
     });
   } catch (error) {
     const message = error instanceof Error ? error.message : 'Unknown error';
-    sendJson(res, 500, { success: false, error: message });
+    const status = message.startsWith('INVALID_COUPON') || message.startsWith('MIGRATION_REQUIRED') ? 400 : 500;
+    sendJson(res, status, { success: false, error: message, message: message.replace(/^[A-Z_]+:\\s*/, '') });
   }
 };
 
@@ -176,7 +180,8 @@ export const getOrderDetails = async (
     });
   } catch (error) {
     const message = error instanceof Error ? error.message : 'Unknown error';
-    sendJson(res, 500, { success: false, error: message });
+    const status = message.startsWith('INVALID_COUPON') || message.startsWith('MIGRATION_REQUIRED') ? 400 : 500;
+    sendJson(res, status, { success: false, error: message, message: message.replace(/^[A-Z_]+:\\s*/, '') });
   }
 };
 

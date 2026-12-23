@@ -71,6 +71,8 @@ export interface Order {
   deliveryFee: number; // Free shipping for all orders
   freeShippingThreshold: number; // 0: no minimum order value
   totalAmount: number; // subtotal + deliveryFee
+  couponCode?: string | undefined;
+  couponDiscountAmount?: number | undefined;
   paymentMethod: PaymentMethod;
   paymentStatus: PaymentStatus;
   transactionId?: string | undefined;
@@ -118,5 +120,7 @@ export interface CheckoutPricingSummary {
   isFreeShipping: boolean;
   freeShippingThreshold: number;
   totalPayable: number;
+  couponCode?: string | undefined;
+  couponDiscountAmount?: number | undefined;
   currency: 'INR';
 }

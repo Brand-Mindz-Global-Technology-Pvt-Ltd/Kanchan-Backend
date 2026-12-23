@@ -1,0 +1,19 @@
+import type { IncomingMessage, ServerResponse } from 'node:http';
+import * as customerService from '../services/customer.service.ts';
+import { authenticateAdminRequest } from './admin.controller.ts';
+import * as cartService from '../services/cart.service.ts';
+import * as couponService from '../services/coupon.service.ts';
+import { COUPON_FEATURE_ENABLED } from '../config/features.ts';
+import { parseJsonBody, sendJson } from '../middleware/http.middleware.ts';
+import type { CouponInput } from '../types/coupon.types.ts';
+
+const unavailable = (res: ServerResponse) => sendJson(res, 503, { success: false, code: 'COUPON_FEATURE_UNAVAILABLE', error: 'Coupon Management is not enabled on this server.' });
+const customerBearer = (req: IncomingMessage): string | null => req.headers.authorization?.startsWith('Bearer ') ? req.headers.authorization.slice(7).trim() : null;
+const errorResponse = (res: ServerResponse, error: unknown) => { const message = error instanceof Error ? error.message : 'Coupon request failed'; const status = message.startsWith('INVALID_COUPON') ? 400 : message.startsWith('DUPLICATE_COUPON') || message.startsWith('COUPON_DELETE_BLOCKED') ? 409 : message.startsWith('COUPON_NOT_FOUND') ? 404 : message.startsWith('COUPON_FEATURE') || message.startsWith('MIGRATION_REQUIRED') ? 503 : 400; sendJson(res, status, { success: false, error: message, message: message.replace(/^[A-Z_]+:\s*/, '') }); };
+
+export async function validate(req: IncomingMessage, res: ServerResponse): Promise<void> { if (!COUPON_FEATURE_ENABLED) return unavailable(res); try { const token = customerBearer(req); const customer = token ? await customerService.verifySessionToken(token) : null; if (!customer) return sendJson(res, 401, { success: false, error: 'Unauthorized' }); const body = await parseJsonBody<{ code?: string }>(req); if (!body?.code) return sendJson(res, 400, { success: false, error: 'Coupon code is required' }); const cart = await cartService.getCart(customer.id); const result = await couponService.validateCouponForSubtotal(customer.id, body.code, cart.subtotal); sendJson(res, 200, { success: true, data: result }); } catch (error) { errorResponse(res, error); } }
+export async function list(req: IncomingMessage, res: ServerResponse): Promise<void> { if (!COUPON_FEATURE_ENABLED) return unavailable(res); if (!authenticateAdminRequest(req, res)) return; try { sendJson(res, 200, { success: true, data: await couponService.listCoupons() }); } catch (error) { errorResponse(res, error); } }
+export async function create(req: IncomingMessage, res: ServerResponse): Promise<void> { if (!COUPON_FEATURE_ENABLED) return unavailable(res); if (!authenticateAdminRequest(req, res)) return; try { const body = await parseJsonBody<CouponInput>(req); if (!body) return sendJson(res, 400, { success: false, error: 'Request body is required' }); sendJson(res, 201, { success: true, data: await couponService.createCoupon(body) }); } catch (error) { errorResponse(res, error); } }
+export async function update(req: IncomingMessage, res: ServerResponse, id: string): Promise<void> { if (!COUPON_FEATURE_ENABLED) return unavailable(res); if (!authenticateAdminRequest(req, res)) return; try { const body = await parseJsonBody<CouponInput>(req); if (!body) return sendJson(res, 400, { success: false, error: 'Request body is required' }); sendJson(res, 200, { success: true, data: await couponService.updateCoupon(id, body) }); } catch (error) { errorResponse(res, error); } }
+
+export async function remove(req: IncomingMessage, res: ServerResponse, id: string): Promise<void> { if (!COUPON_FEATURE_ENABLED) return unavailable(res); if (!authenticateAdminRequest(req, res)) return; try { await couponService.deleteCoupon(id); sendJson(res, 200, { success: true, message: 'Coupon deleted successfully' }); } catch (error) { errorResponse(res, error); } }

@@ -2,6 +2,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import * as adminController from '../controllers/admin.controller.ts';
 import { sendJson } from '../middleware/http.middleware.ts';
 import * as reviewController from '../controllers/review.controller.ts';
+import * as reconciliationController from '../controllers/payment.reconciliation.controller.ts';
 
 export const handleAdminRoutes = async (
   req: IncomingMessage,
@@ -10,6 +11,12 @@ export const handleAdminRoutes = async (
 ): Promise<boolean> => {
   const pathname = url.pathname.replace(/\/+$/, '') || '/';
   const method = req.method?.toUpperCase();
+
+  if (pathname === '/api/admin/payment-reconciliations') {
+    if (method === 'GET') await reconciliationController.listUnresolved(req, res);
+    else sendJson(res, 405, { success: false, error: `Method ${method} Not Allowed on ${pathname}` });
+    return true;
+  }
 
   if (pathname === '/api/admin/reviews/pending-count' && method === 'GET') { await reviewController.adminCount(req, res); return true; }
   if (pathname === '/api/admin/reviews' && method === 'GET') { await reviewController.adminList(req, res, url); return true; }
